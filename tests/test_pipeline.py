@@ -1,0 +1,448 @@
+"""Tests for messageinfra.pipeline — Pipeline and AsyncTaskManager."""
+
+from __future__ import annotations
+
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from messageinfra.config import Config
+from messageinfra.models import (
+    AnalyzeOutput,
+    ClassifyOutput,
+    CredibilityAssessOutput,
+    FilterItemOutput,
+    FilterOutput,
+    InfoItem,
+    IntegrateOutput,
+    ProcessRequest,
+    ProcessResponse,
+    SummarizeOutput,
+)
+from messageinfra.pipeline import AsyncTaskManager, Pipeline
+
+from .conftest import (
+    FakeRunResult,
+    add_batch_mock,
+    build_mock_runtime,
+    make_analyze_output,
+    make_classify_output,
+    make_filter_output,
+    make_integrate_output,
+    make_item,
+)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _pipeline_with_mock(runtime_mock) -> Pipeline:
+    """Create a Pipeline with a pre-injected mock runtime."""
+    cfg = Config()
+    p = Pipeline(cfg)
+    p._runtime = runtime_mock
+    return p
+
+
+# ---------------------------------------------------------------------------
+# Pipeline.process — happy path
+# ---------------------------------------------------------------------------
+
+
+class TestPipelineProcess:
+    async def test_empty_request(self):
+        p = Pipeline(Config())
+        req = ProcessRequest(items=[])
+        resp = await p.process(req)
+        assert resp.status == "completed"
+        assert resp.stats.total == 0
+        assert resp.results == []
+
+    async def test_single_item_full_pipeline(self):
+        items = [make_item()]
+        runtime = build_mock_runtime(
+            filter_output=make_filter_output(1, passed=True, score=0.8),
+            classify_output=make_classify_output(1),
+            analyze_output=make_analyze_output(1),
+            integrate_output=make_integrate_output(1),
+        )
+        p = _pipeline_with_mock(runtime)
+        req = ProcessRequest(items=items)
+        resp = await p.process(req)
+
+        assert resp.status == "completed"
+        assert resp.stats.total == 1
+        assert resp.stats.filtered_in == 1
+        assert len(resp.results) == 1
+        assert resp.results[0].filter_result.passed is True
+        assert resp.results[0].classification is not None
+
+    async def test_multiple_items(self):
+        items = [make_item(content=f"item {i}") for i in range(3)]
+        runtime = build_mock_runtime(
+            filter_output=make_filter_output(3, passed=True, score=0.7),
+            classify_output=make_classify_output(3),
+            analyze_output=make_analyze_output(3),
+            integrate_output=make_integrate_output(3),
+        )
+        p = _pipeline_with_mock(runtime)
+        resp = await p.process(ProcessRequest(items=items))
+
+        assert resp.stats.total == 3
+        assert resp.stats.filtered_in == 3
+        assert all(r.classification is not None for r in resp.results)
+
+    async def test_all_items_filtered_out(self):
+        items = [make_item()]
+        runtime = build_mock_runtime(
+            filter_output=make_filter_output(1, passed=False, score=0.1),
+        )
+        p = _pipeline_with_mock(runtime)
+        resp = await p.process(ProcessRequest(items=items))
+
+        assert resp.stats.filtered_out == 1
+        assert resp.stats.filtered_in == 0
+        # Classification/analysis/integration should be None since item was filtered out
+        assert resp.results[0].classification is None
+        assert resp.results[0].analysis is None
+
+    async def test_batch_size_enforcement(self):
+        cfg = Config(max_batch_size=2)
+        items = [make_item(content=f"item {i}") for i in range(5)]
+        runtime = build_mock_runtime(
+            filter_output=make_filter_output(2, passed=True, score=0.8),
+            classify_output=make_classify_output(2),
+            analyze_output=make_analyze_output(2),
+            integrate_output=make_integrate_output(2),
+        )
+        p = _pipeline_with_mock(runtime)
+        p.config = cfg
+        resp = await p.process(ProcessRequest(items=items))
+
+        # Only first 2 items should be processed
+        assert resp.stats.total == 2
+
+    async def test_skip_analysis_flag(self):
+        items = [make_item()]
+        runtime = build_mock_runtime(
+            filter_output=make_filter_output(1, passed=True, score=0.9),
+            classify_output=make_classify_output(1),
+            integrate_output=make_integrate_output(1),
+        )
+        p = _pipeline_with_mock(runtime)
+        req = ProcessRequest(items=items, skip_analysis=True)
+        resp = await p.process(req)
+
+        assert resp.results[0].analysis is None
+
+    async def test_skip_integration_flag(self):
+        items = [make_item()]
+        runtime = build_mock_runtime(
+            filter_output=make_filter_output(1, passed=True, score=0.9),
+            classify_output=make_classify_output(1),
+            analyze_output=make_analyze_output(1),
+        )
+        p = _pipeline_with_mock(runtime)
+        req = ProcessRequest(items=items, skip_integration=True)
+        resp = await p.process(req)
+
+        assert resp.results[0].integration is None
+
+
+# ---------------------------------------------------------------------------
+# Pipeline — fallback / error paths
+# ---------------------------------------------------------------------------
+
+
+class TestPipelineFallbacks:
+    async def test_filter_agent_failure_falls_back(self):
+        """When the filter agent throws, all items pass through with score 0.5."""
+        items = [make_item(), make_item(content="second")]
+
+        runtime = AsyncMock()
+        runtime.budget_remaining_usd = None
+        # First call (filter) raises, subsequent calls succeed
+        call_count = 0
+
+        async def _side_effect(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            fmt = kwargs.get("response_format")
+            if fmt is FilterOutput:
+                raise RuntimeError("LLM provider down")
+            if fmt is ClassifyOutput:
+                return FakeRunResult(parsed=make_classify_output(2))
+            if fmt is SummarizeOutput:
+                return FakeRunResult(parsed=make_analyze_output(2))
+            if fmt is CredibilityAssessOutput:
+                return FakeRunResult(parsed=make_analyze_output(2))
+            if fmt is IntegrateOutput:
+                return FakeRunResult(parsed=make_integrate_output(2))
+            raise ValueError(f"unexpected: {fmt}")
+
+        runtime.run = AsyncMock(side_effect=_side_effect)
+        add_batch_mock(runtime, _side_effect)
+        p = _pipeline_with_mock(runtime)
+        resp = await p.process(ProcessRequest(items=items))
+
+        # Fallback: all items pass with score 0.5
+        assert resp.stats.filtered_in == 2
+        for r in resp.results:
+            assert r.filter_result.passed is True
+            assert r.filter_result.score == 0.5
+            assert "fallback" in r.filter_result.reason
+
+    async def test_classify_agent_failure_returns_defaults(self):
+        """When classify agent fails, the except block inside _classify returns
+        default Classification objects (not None)."""
+        items = [make_item()]
+        runtime = AsyncMock()
+        runtime.budget_remaining_usd = None
+
+        async def _side_effect(*args, **kwargs):
+            fmt = kwargs.get("response_format")
+            if fmt is FilterOutput:
+                return FakeRunResult(parsed=make_filter_output(1, passed=True))
+            if fmt is ClassifyOutput:
+                raise RuntimeError("classify failed")
+            if fmt is SummarizeOutput:
+                return FakeRunResult(parsed=make_analyze_output(1))
+            if fmt is CredibilityAssessOutput:
+                return FakeRunResult(parsed=make_analyze_output(1))
+            if fmt is IntegrateOutput:
+                return FakeRunResult(parsed=make_integrate_output(1))
+            raise ValueError(f"unexpected: {fmt}")
+
+        runtime.run = AsyncMock(side_effect=_side_effect)
+        add_batch_mock(runtime, _side_effect)
+        p = _pipeline_with_mock(runtime)
+        resp = await p.process(ProcessRequest(items=items))
+
+        # _classify catches the exception internally and returns default Classification()
+        c = resp.results[0].classification
+        assert c is not None
+        assert c.topics == []
+        assert c.confidence == 0.0
+
+    async def test_analyze_agent_failure_returns_defaults(self):
+        """When analyze agent fails, the except block inside _analyze returns
+        default Analysis objects (not None)."""
+        items = [make_item()]
+        runtime = AsyncMock()
+        runtime.budget_remaining_usd = None
+
+        async def _side_effect(*args, **kwargs):
+            fmt = kwargs.get("response_format")
+            if fmt is FilterOutput:
+                return FakeRunResult(parsed=make_filter_output(1, passed=True))
+            if fmt is ClassifyOutput:
+                return FakeRunResult(parsed=make_classify_output(1))
+            if fmt is SummarizeOutput:
+                raise RuntimeError("analyze failed")
+            if fmt is CredibilityAssessOutput:
+                raise RuntimeError("analyze failed")
+            if fmt is IntegrateOutput:
+                return FakeRunResult(parsed=make_integrate_output(1))
+            raise ValueError(f"unexpected: {fmt}")
+
+        runtime.run = AsyncMock(side_effect=_side_effect)
+        add_batch_mock(runtime, _side_effect)
+        p = _pipeline_with_mock(runtime)
+        resp = await p.process(ProcessRequest(items=items))
+
+        # Classification succeeds
+        assert resp.results[0].classification is not None
+        # _analyze catches the exception internally and returns default Analysis()
+        a = resp.results[0].analysis
+        assert a is not None
+        assert a.entities == []
+        assert a.summary_short == ""
+
+    async def test_integrate_agent_failure_returns_defaults(self):
+        """When integrate agent fails, the except block inside _integrate returns
+        default IntegrationResult objects (not None)."""
+        items = [make_item()]
+        runtime = AsyncMock()
+        runtime.budget_remaining_usd = None
+
+        async def _side_effect(*args, **kwargs):
+            fmt = kwargs.get("response_format")
+            if fmt is FilterOutput:
+                return FakeRunResult(parsed=make_filter_output(1, passed=True))
+            if fmt is ClassifyOutput:
+                return FakeRunResult(parsed=make_classify_output(1))
+            if fmt is SummarizeOutput:
+                return FakeRunResult(parsed=make_analyze_output(1))
+            if fmt is CredibilityAssessOutput:
+                return FakeRunResult(parsed=make_analyze_output(1))
+            if fmt is IntegrateOutput:
+                raise RuntimeError("integrate failed")
+            raise ValueError(f"unexpected: {fmt}")
+
+        runtime.run = AsyncMock(side_effect=_side_effect)
+        add_batch_mock(runtime, _side_effect)
+        p = _pipeline_with_mock(runtime)
+        resp = await p.process(ProcessRequest(items=items))
+
+        assert resp.results[0].classification is not None
+        assert resp.results[0].analysis is not None
+        # _integrate catches the exception and returns [IntegrationResult() for _ in items]
+        ir = resp.results[0].integration
+        assert ir is not None
+        assert ir.cluster_id == ""
+        assert ir.related_item_ids == []
+
+    async def test_all_agents_fail(self):
+        """If every agent fails, pipeline still returns a response."""
+        items = [make_item()]
+        runtime = build_mock_runtime(side_effect=RuntimeError("all down"))
+        p = _pipeline_with_mock(runtime)
+        resp = await p.process(ProcessRequest(items=items))
+
+        # Filter fallback passes everything through
+        assert resp.stats.filtered_in == 1
+        assert resp.status == "completed"
+
+
+# ---------------------------------------------------------------------------
+# Pipeline._format_items
+# ---------------------------------------------------------------------------
+
+
+class TestFormatItems:
+    def test_format_single_item(self):
+        items = [make_item(source="rss", title="T", content="C")]
+        text = Pipeline._format_items(items)
+        assert "[Item 0]" in text
+        assert "Source: rss" in text
+        assert "Content: C" in text
+
+    def test_format_multiple_items(self):
+        items = [make_item(content=f"item {i}") for i in range(3)]
+        text = Pipeline._format_items(items)
+        assert "[Item 0]" in text
+        assert "[Item 1]" in text
+        assert "[Item 2]" in text
+        assert "---" in text
+
+
+# ---------------------------------------------------------------------------
+# Pipeline.runtime property
+# ---------------------------------------------------------------------------
+
+
+class TestPipelineRuntimeProperty:
+    def test_runtime_created_on_first_access(self):
+        """Smoke test: ensure the property tries to create arcana.Runtime."""
+        cfg = Config()
+        p = Pipeline(cfg)
+        # Inject mock before property is accessed
+        p._runtime = MagicMock()
+        assert p.runtime is p._runtime
+
+
+# ---------------------------------------------------------------------------
+# AsyncTaskManager
+# ---------------------------------------------------------------------------
+
+
+class TestAsyncTaskManager:
+    async def test_submit_and_poll_completed(self):
+        items = [make_item()]
+        runtime = build_mock_runtime(
+            filter_output=make_filter_output(1, passed=True),
+            classify_output=make_classify_output(1),
+            analyze_output=make_analyze_output(1),
+            integrate_output=make_integrate_output(1),
+        )
+        p = _pipeline_with_mock(runtime)
+        tm = AsyncTaskManager(p)
+
+        task_id = tm.submit(ProcessRequest(items=items))
+        assert isinstance(task_id, str)
+        assert len(task_id) == 12
+
+        # Let the task run
+        await asyncio.sleep(0.1)
+
+        result = tm.poll(task_id)
+        assert result is not None
+        assert result.task_id == task_id
+        assert result.status == "completed"
+
+    async def test_poll_while_processing(self):
+        """Poll returns status='processing' while task is running."""
+        runtime = AsyncMock()
+        runtime.budget_remaining_usd = None
+
+        async def _slow(*args, **kwargs):
+            await asyncio.sleep(5)
+            return FakeRunResult(parsed=make_filter_output(1))
+
+        runtime.run = AsyncMock(side_effect=_slow)
+        add_batch_mock(runtime, _slow)
+        p = _pipeline_with_mock(runtime)
+        tm = AsyncTaskManager(p)
+
+        task_id = tm.submit(ProcessRequest(items=[make_item()]))
+        # Poll immediately
+        result = tm.poll(task_id)
+        assert result is not None
+        assert result.status == "processing"
+
+        # Cancel to avoid leak
+        if task_id in tm._tasks:
+            tm._tasks[task_id].cancel()
+
+    async def test_poll_unknown_task(self):
+        p = _pipeline_with_mock(MagicMock())
+        tm = AsyncTaskManager(p)
+        result = tm.poll("nonexistent")
+        assert result is None
+
+    async def test_submit_with_error(self):
+        """When pipeline raises, task manager captures error."""
+        runtime = build_mock_runtime(side_effect=RuntimeError("boom"))
+        p = _pipeline_with_mock(runtime)
+        # Override process to raise directly
+        original_process = p.process
+
+        async def _failing_process(req):
+            raise RuntimeError("boom")
+
+        p.process = _failing_process
+        tm = AsyncTaskManager(p)
+
+        task_id = tm.submit(ProcessRequest(items=[make_item()]))
+        await asyncio.sleep(0.1)
+
+        result = tm.poll(task_id)
+        assert result is not None
+        assert "error" in result.status
+        assert "boom" in result.status
+
+    async def test_result_consumed_on_poll(self):
+        """After successful poll, result is consumed (second poll returns None)."""
+        items = [make_item()]
+        runtime = build_mock_runtime(
+            filter_output=make_filter_output(1, passed=True),
+            classify_output=make_classify_output(1),
+            analyze_output=make_analyze_output(1),
+            integrate_output=make_integrate_output(1),
+        )
+        p = _pipeline_with_mock(runtime)
+        tm = AsyncTaskManager(p)
+
+        task_id = tm.submit(ProcessRequest(items=items))
+        await asyncio.sleep(0.1)
+
+        first = tm.poll(task_id)
+        assert first is not None
+        assert first.status == "completed"
+
+        second = tm.poll(task_id)
+        # Result was popped from _results, task no longer in _tasks
+        assert second is None

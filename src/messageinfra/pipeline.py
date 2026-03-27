@@ -1,0 +1,523 @@
+"""Main processing pipeline for messageinfra.
+
+Uses arcana v0.2.0 native APIs:
+- system= for role separation
+- result.parsed for typed structured output
+- on_parse_error= callback for fuzzy JSON fixing
+- Provider auto-downgrades response_format for DeepSeek/Ollama
+- Non-streaming for structured output (automatic)
+- context= for inter-agent context passing
+- runtime.budget_remaining_usd for mid-pipeline budget checks
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import html
+import json
+import logging
+import re
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+import arcana
+
+from .agents import (
+    ANALYZER_AGENT_PROMPT,
+    CLASSIFIER_AGENT_PROMPT,
+    CREDIBILITY_AGENT_PROMPT,
+    FILTER_AGENT_PROMPT,
+    INTEGRATOR_AGENT_PROMPT,
+    SUMMARIZER_AGENT_PROMPT,
+)
+from .config import Config
+from .models import (
+    Analysis,
+    AnalyzeOutput,
+    Classification,
+    ClassifyOutput,
+    Credibility,
+    CredibilityAssessOutput,
+    Entity,
+    FilterOutput,
+    FilterResult,
+    InfoItem,
+    IntegrateOutput,
+    IntegrationResult,
+    ProcessedItem,
+    ProcessRequest,
+    ProcessResponse,
+    ProcessStats,
+    SummarizeOutput,
+)
+from .tools import build_tools
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# on_parse_error callback — fixes common LLM JSON issues
+# ---------------------------------------------------------------------------
+
+def _fix_parse_error(raw: str, error: Exception):
+    """Attempt to salvage structured output when Pydantic validation fails.
+
+    Called by arcana when the LLM returns text that doesn't match the schema.
+    Handles: markdown code blocks, trailing commas, enum case mismatches.
+    Returns a dict for arcana to re-validate, or None if unfixable.
+    """
+    if not raw:
+        return None
+    cleaned = raw.strip()
+
+    # Strip markdown code blocks
+    if cleaned.startswith("```"):
+        lines = cleaned.split("\n")
+        lines = [l for l in lines if not l.strip().startswith("```")]
+        cleaned = "\n".join(lines).strip()
+
+    # Find JSON object
+    start = cleaned.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    end = start
+    for i, c in enumerate(cleaned[start:], start):
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                end = i
+                break
+    json_str = cleaned[start : end + 1]
+
+    # Remove trailing commas
+    json_str = re.sub(r",\s*([}\]])", r"\1", json_str)
+
+    try:
+        data = json.loads(json_str)
+    except json.JSONDecodeError:
+        return None
+
+    _normalize_enums(data)
+    return data
+
+
+def _normalize_enums(obj):
+    """Recursively normalize string values that look like enum variants."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, str):
+                obj[k] = v.strip().lower().replace(" ", "_").replace("-", "_")
+            else:
+                _normalize_enums(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            _normalize_enums(item)
+
+
+# ---------------------------------------------------------------------------
+# Preprocessing helpers
+# ---------------------------------------------------------------------------
+
+
+def _preprocess_content(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = re.sub(r"<[^>]+>", " ", text)
+    cleaned = html.unescape(cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _content_hash(text: str) -> str:
+    if not text or not text.strip():
+        return "EMPTY"
+    normalized = re.sub(r"\s+", " ", text.strip().lower())
+    return hashlib.sha256(normalized.encode()).hexdigest()[:32]
+
+
+def _assess_freshness(ts: datetime) -> str:
+    now = datetime.now(timezone.utc)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    age_hours = (now - ts).total_seconds() / 3600
+    if age_hours < 1:
+        return "fresh"
+    elif age_hours < 24:
+        return "recent"
+    elif age_hours < 168:
+        return "stale"
+    return "old"
+
+
+# ---------------------------------------------------------------------------
+# Pipeline
+# ---------------------------------------------------------------------------
+
+class Pipeline:
+    """Information processing pipeline using arcana agent team."""
+
+    def __init__(self, config: Config | None = None) -> None:
+        self.config = config or Config()
+        self._runtime: arcana.Runtime | None = None
+
+    @property
+    def runtime(self) -> arcana.Runtime:
+        if self._runtime is None:
+            self._runtime = arcana.Runtime(
+                providers=self.config.build_providers(),
+                tools=build_tools(),
+                budget=arcana.Budget(
+                    max_cost_usd=self.config.budget.max_cost_usd,
+                    max_tokens=self.config.budget.max_tokens,
+                ),
+            )
+        return self._runtime
+
+    async def process(self, request: ProcessRequest) -> ProcessResponse:
+        start = time.monotonic()
+
+        if not request.items:
+            return ProcessResponse(
+                status="completed", results=[], stats=ProcessStats(total=0),
+            )
+
+        items = request.items[: self.config.max_batch_size]
+
+        # Stage 1: Filter
+        filter_results = await self._filter(items, request.filter_threshold)
+
+        passed_items: list[tuple[int, InfoItem]] = []
+        processed: list[ProcessedItem] = []
+
+        for i, (item, fr) in enumerate(zip(items, filter_results)):
+            pi = ProcessedItem(original=item, filter_result=fr)
+            if fr.passed:
+                passed_items.append((len(processed), item))
+            processed.append(pi)
+
+        # Stage 2: ALL remaining agents in parallel
+        # Classify, Summarize, Credibility, Integrate are independent — run them all at once
+        if passed_items and self._has_budget():
+            passed_only = [item for _, item in passed_items]
+            filter_ctx = self._build_filter_context(filter_results, items)
+
+            parallel_tasks: dict[str, Any] = {
+                "classify": self._classify(passed_only, context=filter_ctx),
+            }
+            if not request.skip_analysis:
+                parallel_tasks["analyze"] = self._analyze(passed_only, context=filter_ctx)
+            if not request.skip_integration:
+                parallel_tasks["integrate"] = self._integrate(passed_only)
+
+            task_names = list(parallel_tasks.keys())
+            results = await asyncio.gather(
+                *parallel_tasks.values(), return_exceptions=True
+            )
+            result_map = {
+                name: (r if not isinstance(r, Exception) else None)
+                for name, r in zip(task_names, results)
+            }
+
+            classifications = result_map.get("classify")
+            analyses = result_map.get("analyze")
+            integrations = result_map.get("integrate")
+
+            for j, (proc_idx, _) in enumerate(passed_items):
+                if classifications and j < len(classifications):
+                    processed[proc_idx].classification = classifications[j]
+                if analyses and j < len(analyses):
+                    processed[proc_idx].analysis = analyses[j]
+                if integrations and j < len(integrations):
+                    processed[proc_idx].integration = integrations[j]
+
+        elapsed_ms = int((time.monotonic() - start) * 1000)
+        passed_count = sum(1 for p in processed if p.filter_result.passed)
+
+        return ProcessResponse(
+            status="completed",
+            results=processed,
+            stats=ProcessStats(
+                total=len(items),
+                filtered_in=passed_count,
+                filtered_out=len(items) - passed_count,
+                processing_time_ms=elapsed_ms,
+            ),
+        )
+
+    def _has_budget(self) -> bool:
+        remaining = self.runtime.budget_remaining_usd
+        if remaining is None:
+            return True
+        if remaining <= 0:
+            logger.warning("Budget exhausted ($%.4f remaining), skipping stage", remaining)
+            return False
+        return True
+
+    @staticmethod
+    def _build_filter_context(filter_results: list[FilterResult], items: list[InfoItem]) -> str:
+        passed = sum(1 for fr in filter_results if fr.passed)
+        return f"Filter stage completed: {passed}/{len(items)} items passed."
+
+    def _enrich_items_text(self, items: list[InfoItem]) -> str:
+        parts = []
+        seen_hashes: set[str] = set()
+        for i, item in enumerate(items):
+            clean = _preprocess_content(item.content)
+            chash = _content_hash(clean)
+            freshness = _assess_freshness(item.timestamp)
+            is_dup = chash in seen_hashes
+            seen_hashes.add(chash)
+            word_count = len(clean.split()) if clean else 0
+            parts.append(
+                f"[Item {i}]\n"
+                f"Source: {item.source}\n"
+                f"Title: {item.title}\n"
+                f"Timestamp: {item.timestamp.isoformat()} (freshness: {freshness})\n"
+                f"Content Hash: {chash}{' [DUPLICATE]' if is_dup else ''}\n"
+                f"Word Count: {word_count}\n"
+                f"Content: {clean}\n"
+            )
+        return "\n---\n".join(parts)
+
+    # ------------------------------------------------------------------
+    # Batch helper — splits items into chunks, runs via run_batch
+    # ------------------------------------------------------------------
+
+    BATCH_SIZE = 3  # Items per LLM call — small enough for DeepSeek JSON reliability
+
+    def _chunk_items(self, items: list[InfoItem]) -> list[list[InfoItem]]:
+        """Split items into small batches."""
+        bs = self.BATCH_SIZE
+        return [items[i : i + bs] for i in range(0, len(items), bs)]
+
+    # ------------------------------------------------------------------
+    # Agent methods — all use run_batch for concurrent small requests
+    # ------------------------------------------------------------------
+
+    async def _filter(self, items: list[InfoItem], threshold: float) -> list[FilterResult]:
+        chunks = self._chunk_items(items)
+        tasks = []
+        for chunk_idx, chunk in enumerate(chunks):
+            offset = chunk_idx * self.BATCH_SIZE
+            items_text = self._enrich_items_text(chunk)
+            # Re-index items within each chunk starting from 0
+            tasks.append({
+                "goal": (
+                    f"Filter the following {len(chunk)} information items. "
+                    f"Relevance threshold is {threshold}.\n\n{items_text}"
+                ),
+                "system": FILTER_AGENT_PROMPT,
+                "response_format": FilterOutput,
+                "on_parse_error": _fix_parse_error,
+            })
+
+        batch_result = await self.runtime.run_batch(tasks, concurrency=len(tasks))
+
+        # Merge results from all chunks
+        all_results: list[FilterResult] = []
+        for chunk_idx, (chunk, run_result) in enumerate(zip(chunks, batch_result.results)):
+            if run_result.success and run_result.parsed is not None:
+                result_map = {item.index: item for item in run_result.parsed.items}
+                for i in range(len(chunk)):
+                    if i in result_map:
+                        all_results.append(FilterResult(
+                            passed=result_map[i].passed,
+                            score=result_map[i].score,
+                            reason=result_map[i].reason,
+                        ))
+                    else:
+                        all_results.append(FilterResult(passed=False, score=0.0, reason="not evaluated"))
+            else:
+                # Fallback for failed chunk
+                logger.warning("Filter batch %d failed, using fallback", chunk_idx)
+                all_results.extend(
+                    FilterResult(passed=True, score=0.5, reason="fallback: agent unavailable")
+                    for _ in chunk
+                )
+        return all_results
+
+    async def _classify(self, items: list[InfoItem], context: str = "") -> list[Classification]:
+        chunks = self._chunk_items(items)
+        tasks = []
+        for chunk in chunks:
+            items_text = self._enrich_items_text(chunk)
+            tasks.append({
+                "goal": f"Classify the following {len(chunk)} information items.\n\n{items_text}",
+                "system": CLASSIFIER_AGENT_PROMPT,
+                "response_format": ClassifyOutput,
+                "context": context or None,
+                "on_parse_error": _fix_parse_error,
+            })
+
+        batch_result = await self.runtime.run_batch(tasks, concurrency=len(tasks))
+
+        all_results: list[Classification] = []
+        for chunk, run_result in zip(chunks, batch_result.results):
+            if run_result.success and run_result.parsed is not None:
+                result_map = {item.index: item for item in run_result.parsed.items}
+                for i in range(len(chunk)):
+                    if i in result_map:
+                        r = result_map[i]
+                        all_results.append(Classification(
+                            topics=r.topics, urgency=r.urgency,
+                            info_type=r.info_type, confidence=r.confidence,
+                        ))
+                    else:
+                        all_results.append(Classification())
+            else:
+                all_results.extend(Classification() for _ in chunk)
+        return all_results
+
+    async def _analyze(self, items: list[InfoItem], context: str = "") -> list[Analysis]:
+        """Run summarizer + credibility as batched tasks, all concurrent."""
+        chunks = self._chunk_items(items)
+        tasks = []
+
+        # Build summarize tasks for each chunk
+        summarize_indices: list[int] = []  # Track which task indices are summarize
+        credibility_indices: list[int] = []
+
+        for chunk in chunks:
+            items_text = self._enrich_items_text(chunk)
+            summarize_indices.append(len(tasks))
+            tasks.append({
+                "goal": f"Summarize the following {len(chunk)} information items.\n\n{items_text}",
+                "system": SUMMARIZER_AGENT_PROMPT,
+                "response_format": SummarizeOutput,
+                "context": context or None,
+                "on_parse_error": _fix_parse_error,
+            })
+            credibility_indices.append(len(tasks))
+            tasks.append({
+                "goal": f"Assess credibility of the following {len(chunk)} information items.\n\n{items_text}",
+                "system": CREDIBILITY_AGENT_PROMPT,
+                "response_format": CredibilityAssessOutput,
+                "context": context or None,
+                "on_parse_error": _fix_parse_error,
+            })
+
+        # All summarize + credibility tasks run concurrently
+        batch_result = await self.runtime.run_batch(tasks, concurrency=len(tasks))
+
+        # Merge: pair up summarize + credibility results per chunk
+        all_analyses: list[Analysis] = []
+        for chunk_idx, chunk in enumerate(chunks):
+            sum_result = batch_result.results[summarize_indices[chunk_idx]]
+            cred_result = batch_result.results[credibility_indices[chunk_idx]]
+
+            sum_map: dict = {}
+            if sum_result.success and sum_result.parsed is not None:
+                sum_map = {item.index: item for item in sum_result.parsed.items}
+
+            cred_map: dict = {}
+            if cred_result.success and cred_result.parsed is not None:
+                cred_map = {item.index: item for item in cred_result.parsed.items}
+
+            for i in range(len(chunk)):
+                s = sum_map.get(i)
+                c = cred_map.get(i)
+                all_analyses.append(Analysis(
+                    entities=[Entity(text=e.text, entity_type=e.entity_type) for e in (s.entities if s else [])],
+                    sentiment=s.sentiment if s else "neutral",
+                    intent=s.intent if s else "",
+                    summary_short=s.summary_short if s else "",
+                    summary_long=s.summary_long if s else "",
+                    credibility=Credibility(
+                        score=c.credibility.score if c else 0.5,
+                        level=c.credibility.level if c else "unknown",
+                        source_reputation=c.credibility.source_reputation if c else "",
+                        evidence_quality=c.credibility.evidence_quality if c else "",
+                        red_flags=c.credibility.red_flags if c else [],
+                        reasoning=c.credibility.reasoning if c else "",
+                    ),
+                ))
+        return all_analyses
+
+    async def _integrate(self, items: list[InfoItem]) -> list[IntegrationResult]:
+        """Integration needs full item list for clustering — no batching, single call."""
+        items_text = self._enrich_items_text(items)
+        goal = f"Integrate the following {len(items)} information items.\n\n{items_text}"
+        try:
+            result = await self.runtime.run(
+                goal, system=INTEGRATOR_AGENT_PROMPT,
+                response_format=IntegrateOutput, on_parse_error=_fix_parse_error,
+            )
+            if not result.success or result.parsed is None:
+                raise RuntimeError("Integrator agent failed")
+            integrations = [IntegrationResult() for _ in items]
+            for cluster in result.parsed.clusters:
+                for idx in cluster.item_indices:
+                    if 0 <= idx < len(items):
+                        integrations[idx] = IntegrationResult(
+                            cluster_id=cluster.cluster_id,
+                            related_item_ids=[str(j) for j in cluster.item_indices if j != idx],
+                            unified_summary=cluster.unified_summary,
+                        )
+            return integrations
+        except Exception:
+            logger.exception("Integrator agent failed, using defaults")
+            return [IntegrationResult() for _ in items]
+
+    @staticmethod
+    def _format_items(items: list[InfoItem]) -> str:
+        parts = []
+        for i, item in enumerate(items):
+            parts.append(
+                f"[Item {i}]\nSource: {item.source}\nTitle: {item.title}\n"
+                f"Timestamp: {item.timestamp.isoformat()}\nContent: {item.content}\n"
+            )
+        return "\n---\n".join(parts)
+
+
+class AsyncTaskManager:
+    """Manages async processing tasks with polling support."""
+
+    RESULT_TTL_SECONDS = 300
+
+    def __init__(self, pipeline: Pipeline) -> None:
+        self.pipeline = pipeline
+        self._tasks: dict[str, asyncio.Task] = {}
+        self._results: dict[str, tuple[ProcessResponse, float]] = {}
+        self._errors: dict[str, tuple[str, float]] = {}
+
+    def submit(self, request: ProcessRequest) -> str:
+        self._cleanup_expired()
+        task_id = uuid.uuid4().hex[:12]
+        self._tasks[task_id] = asyncio.create_task(self._run(task_id, request))
+        return task_id
+
+    async def _run(self, task_id: str, request: ProcessRequest) -> None:
+        try:
+            result = await self.pipeline.process(request)
+            result.task_id = task_id
+            self._results[task_id] = (result, time.monotonic())
+        except Exception as e:
+            logger.exception("Async task %s failed", task_id)
+            self._errors[task_id] = (str(e), time.monotonic())
+        finally:
+            self._tasks.pop(task_id, None)
+
+    def poll(self, task_id: str) -> ProcessResponse | None:
+        self._cleanup_expired()
+        if task_id in self._errors:
+            error_msg, _ = self._errors.pop(task_id)
+            return ProcessResponse(task_id=task_id, status=f"error: {error_msg}")
+        if task_id in self._results:
+            result, _ = self._results.pop(task_id)
+            return result
+        if task_id in self._tasks:
+            return ProcessResponse(task_id=task_id, status="processing")
+        return None
+
+    def _cleanup_expired(self) -> None:
+        now = time.monotonic()
+        cutoff = now - self.RESULT_TTL_SECONDS
+        for k in [k for k, (_, t) in self._results.items() if t < cutoff]:
+            del self._results[k]
+        for k in [k for k, (_, t) in self._errors.items() if t < cutoff]:
+            del self._errors[k]

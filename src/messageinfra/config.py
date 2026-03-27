@@ -1,0 +1,115 @@
+"""Configuration for messageinfra."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+
+def _load_dotenv(path: Path) -> None:
+    """Minimal .env loader — no extra dependency needed."""
+    import os
+
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip("'\"")
+        # Don't override existing env vars
+        if key not in os.environ:
+            os.environ[key] = value
+
+
+class ProviderConfig(BaseModel):
+    """LLM provider configuration."""
+
+    name: str = "deepseek"
+    api_key: str = ""
+    model: str = ""
+    fallbacks: list[str] = Field(default_factory=lambda: ["openai", "anthropic"])
+
+
+class StorageConfig(BaseModel):
+    """Storage configuration."""
+
+    db_path: str = "messageinfra.db"
+    max_items: int = 100_000
+
+
+class BudgetConfig(BaseModel):
+    """Budget limits per processing request."""
+
+    max_cost_usd: float = 1.00
+    max_tokens: int = 500_000  # 4 agents × ~30K tokens each × overhead
+
+
+class Config(BaseModel):
+    """Main configuration."""
+
+    provider: ProviderConfig = Field(default_factory=ProviderConfig)
+    storage: StorageConfig = Field(default_factory=StorageConfig)
+    budget: BudgetConfig = Field(default_factory=BudgetConfig)
+    filter_threshold: float = 0.3
+    max_batch_size: int = 50
+    timeout_seconds: int = 30
+
+    # Extra provider API keys keyed by provider name
+    extra_providers: dict[str, str] = Field(default_factory=dict)
+
+    @classmethod
+    def from_env(cls, env_file: str | None = None, **overrides: Any) -> Config:
+        """Create config from .env file + environment variables.
+
+        Loads .env automatically (project root or specified path).
+        Env vars override .env values.
+        """
+        import os
+        from pathlib import Path
+
+        # Auto-load .env file
+        env_path = Path(env_file) if env_file else None
+        if env_path is None:
+            # Search upward for .env
+            for candidate in [Path.cwd() / ".env", Path(__file__).resolve().parents[2] / ".env"]:
+                if candidate.is_file():
+                    env_path = candidate
+                    break
+        if env_path and env_path.is_file():
+            _load_dotenv(env_path)
+
+        provider_key = os.environ.get("MESSAGEINFRA_API_KEY", "")
+        # Fallback to common provider-specific env vars
+        if not provider_key:
+            for fallback_key in ["DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"]:
+                provider_key = os.environ.get(fallback_key, "")
+                if provider_key:
+                    break
+        provider_name = os.environ.get("MESSAGEINFRA_PROVIDER", "deepseek")
+        db_path = os.environ.get("MESSAGEINFRA_DB", "messageinfra.db")
+
+        extra: dict[str, str] = {}
+        for key, val in os.environ.items():
+            prefix = "MESSAGEINFRA_PROVIDER_"
+            if key.startswith(prefix) and val:
+                extra[key[len(prefix) :].lower()] = val
+
+        return cls(
+            provider=ProviderConfig(name=provider_name, api_key=provider_key),
+            storage=StorageConfig(db_path=db_path),
+            extra_providers=extra,
+            **overrides,
+        )
+
+    def build_providers(self) -> dict[str, str]:
+        """Build provider dict for arcana Runtime."""
+        providers = {}
+        if self.provider.api_key:
+            providers[self.provider.name] = self.provider.api_key
+        providers.update(self.extra_providers)
+        return providers

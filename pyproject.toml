@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "messageinfra"
+version = "0.1.0"
+description = "Information filtering, analysis, and integration agent service"
+requires-python = ">=3.11"
+dependencies = [
+    "arcana-agent>=0.2.0",
+    "pydantic>=2.0",
+    "feedparser>=6.0",
+    "httpx>=0.25",
+    "aiosqlite>=0.19",
+]
+
+[project.optional-dependencies]
+server = ["fastapi>=0.104", "uvicorn>=0.24"]
+dev = [
+    "pytest>=7.0",
+    "pytest-asyncio>=0.23",
+    "respx>=0.21",
+    "fastapi>=0.104",
+    "httpx>=0.25",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/messageinfra"]
