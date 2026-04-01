@@ -47,7 +47,7 @@ class Scheduler:
         self._interval_minutes = interval_minutes
         self._storage_path = storage_path
 
-        self._registry = SourceRegistry()
+        self._registry = SourceRegistry(source_keys=self._config.source_keys)
         self._pipeline = Pipeline(self._config)
         self._storage = Storage(self._storage_path)
 
@@ -127,28 +127,9 @@ class Scheduler:
         """
         logger.info("Scheduler run_once starting (run #%d)", self._run_count + 1)
 
-        # 1. Fetch from sources
+        # 1. Fetch from all sources concurrently (RSS + native)
         sources = self._registry.by_topics(self._topics)
-        all_items: list[InfoItem] = []
-        source_errors: list[str] = []
-
-        for source in sources:
-            try:
-                items = await source.fetch()
-                all_items.extend(items)
-                logger.debug("Fetched %d items from %s", len(items), source.name)
-            except Exception:
-                source_errors.append(source.name)
-                logger.exception("Failed to fetch from %s", source.name)
-            finally:
-                await source.close()
-
-        if source_errors:
-            logger.warning(
-                "Skipped %d failed source(s): %s",
-                len(source_errors),
-                ", ".join(source_errors),
-            )
+        all_items = await SourceRegistry.fetch_concurrent(sources)
 
         # 2. Process through pipeline (empty list yields empty response)
         if not all_items:

@@ -1,0 +1,35 @@
+name: Ty
+role: 独立开发者，arcana agent framework 作者，个人信息基础设施构建者
+interests:
+  - topic: AI agents
+    weight: 1.0
+    note: 正在开发 arcana 框架，关注 agent 架构、tool use、ReAct 模式
+  - topic: LLM infrastructure
+    weight: 0.9
+    note: 关注 inference 优化、量化、serving、成本控制
+  - topic: Python ecosystem
+    weight: 0.7
+    note: asyncio、Pydantic、httpx 等核心库的更新
+  - topic: open source
+    weight: 0.6
+    note: 关注有潜力的新项目和趋势
+  - topic: Crypto/DeFi
+    weight: 0.4
+    note: 长期关注，非核心
+  - topic: AI safety
+    weight: 0.5
+    note: prompt injection、alignment、安全研究
+current_focus:
+  - arcana v0.2 发布
+  - messageinfra 个性化简报功能
+  - openclaw agent 集成
+preferred_sources:
+  - arXiv
+  - Hacker News
+  - Lobsters
+  - GitHub
+min_credibility: 0.3
+custom_instructions: |
+  重点关注可以落地的技术方案，跳过营销软文和泛泛而谈的趋势文章。
+  对 agent 框架、tool use、structured output 相关内容提高优先级。
+  对我正在开发的 arcana/messageinfra 有直接参考价值的内容标记为 must_read。

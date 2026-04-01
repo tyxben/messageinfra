@@ -11,13 +11,27 @@ Usage:
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..models import InfoItem
+from .alphavantage import AlphaVantageSource
+from .arxiv import ArxivSource
 from .base import Source
-from .rss import RssSource
+from .devto import DevToSource
+from .github import GitHubSource
 from .hackernews import HackerNewsSource
+from .lobsters import LobstersSource
+from .newsapi import NewsApiSource
+from .reddit import RedditSource
+from .rss import RssSource
 from .search import DuckDuckGoSource
+from .serper import SerperSource
+from .tavily import TavilySource
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -77,6 +91,48 @@ CURATED_FEEDS: dict[str, list[dict[str, str]]] = {
 ALL_TOPICS = list(CURATED_FEEDS.keys())
 
 
+# ---------------------------------------------------------------------------
+# Native (non-RSS) sources per topic — API-based or structured scrapers
+# ---------------------------------------------------------------------------
+
+NATIVE_SOURCES: dict[str, list[dict]] = {
+    "ai": [
+        {"type": "arxiv", "kwargs": {"query": "cat:cs.AI OR cat:cs.CL", "max_items": 15}},
+        {"type": "lobsters", "kwargs": {"tag": "ai", "max_items": 20}},
+        {"type": "reddit", "kwargs": {"subreddit": "MachineLearning", "sort": "hot", "max_items": 20}},
+        {"type": "devto", "kwargs": {"tag": "ai", "max_items": 15}},
+        {"type": "github", "kwargs": {"language": "python", "max_items": 15}},
+        {"type": "newsapi", "kwargs": {"query": "artificial intelligence"}, "key": "newsapi"},
+        {"type": "tavily", "kwargs": {"query": "latest AI breakthroughs"}, "key": "tavily"},
+        {"type": "serper", "kwargs": {"query": "AI agents LLM", "search_type": "news"}, "key": "serper"},
+    ],
+    "tech": [
+        {"type": "lobsters", "kwargs": {"feed": "hottest", "max_items": 20}},
+        {"type": "reddit", "kwargs": {"subreddit": "programming", "sort": "hot", "max_items": 20}},
+        {"type": "devto", "kwargs": {"max_items": 15}},
+        {"type": "github", "kwargs": {"max_items": 15}},
+        {"type": "serper", "kwargs": {"query": "technology news", "search_type": "news"}, "key": "serper"},
+    ],
+    "crypto": [
+        {"type": "reddit", "kwargs": {"subreddit": "cryptocurrency", "sort": "hot", "max_items": 20}},
+        {"type": "alphavantage", "kwargs": {"topics": "blockchain"}, "key": "alphavantage"},
+    ],
+    "finance": [
+        {"type": "alphavantage", "kwargs": {"topics": "financial_markets,economy_fiscal"}, "key": "alphavantage"},
+        {"type": "reddit", "kwargs": {"subreddit": "finance", "sort": "hot", "max_items": 15}},
+    ],
+    "science": [
+        {"type": "arxiv", "kwargs": {"query": "cat:cs.LG OR cat:cs.CV", "max_items": 15}},
+        {"type": "reddit", "kwargs": {"subreddit": "science", "sort": "hot", "max_items": 15}},
+    ],
+    "opensource": [
+        {"type": "github", "kwargs": {"max_items": 20}},
+        {"type": "lobsters", "kwargs": {"feed": "hottest", "max_items": 15}},
+        {"type": "reddit", "kwargs": {"subreddit": "opensource", "sort": "hot", "max_items": 15}},
+    ],
+}
+
+
 @dataclass
 class SourceRegistry:
     """Registry of pre-configured information sources.
@@ -87,11 +143,47 @@ class SourceRegistry:
     rsshub_base: str = "https://rsshub.app"
     max_items_per_source: int = 20
     custom_feeds: dict[str, list[dict[str, str]]] = field(default_factory=dict)
+    source_keys: dict[str, str] = field(default_factory=dict)
 
     @property
     def topics(self) -> list[str]:
         """All available topic keys."""
         return list(set(ALL_TOPICS) | set(self.custom_feeds.keys()))
+
+    def _build_native_source(self, spec: dict) -> Source | None:
+        """Build a native source from a spec dict. Returns None if key is required but missing."""
+        key_name = spec.get("key")
+        if key_name and key_name not in self.source_keys:
+            return None  # Skip — API key not configured
+
+        kwargs = dict(spec["kwargs"])
+        if key_name:
+            kwargs["api_key"] = self.source_keys[key_name]
+
+        # Normalize the "limit" param — different sources use different names
+        source_type = spec["type"]
+        limit_key = {"tavily": "max_results", "serper": "num"}.get(source_type, "max_items")
+        if limit_key not in kwargs:
+            kwargs[limit_key] = self.max_items_per_source
+        else:
+            kwargs[limit_key] = min(kwargs[limit_key], self.max_items_per_source)
+
+        # Map type name to class
+        builders = {
+            "arxiv": ArxivSource,
+            "lobsters": LobstersSource,
+            "reddit": RedditSource,
+            "devto": DevToSource,
+            "github": GitHubSource,
+            "newsapi": NewsApiSource,
+            "tavily": TavilySource,
+            "serper": SerperSource,
+            "alphavantage": AlphaVantageSource,
+        }
+        cls = builders.get(source_type)
+        if cls is None:
+            return None
+        return cls(**kwargs)
 
     def by_topics(self, topics: list[str]) -> list[Source]:
         """Get ready-to-fetch sources for the given topics."""
@@ -113,6 +205,13 @@ class SourceRegistry:
                     )
                 )
 
+        # Add native (non-RSS) sources for each topic
+        for topic in topics:
+            for spec in NATIVE_SOURCES.get(topic, []):
+                src = self._build_native_source(spec)
+                if src is not None:
+                    sources.append(src)
+
         return sources
 
     def all_sources(self) -> list[Source]:
@@ -127,13 +226,21 @@ class SourceRegistry:
         """Get a DuckDuckGo search source for a query."""
         return DuckDuckGoSource(query=query, max_results=max_results)
 
-    def reddit(self, subreddit: str, max_items: int = 20) -> RssSource:
-        """Get a Reddit subreddit source (free RSS)."""
-        return RssSource(
-            url=f"https://www.reddit.com/r/{subreddit}/.rss",
-            source_name=f"reddit:r/{subreddit}",
-            max_items=max_items,
-        )
+    def reddit(self, subreddit: str, sort: str = "hot", max_items: int = 25) -> RedditSource:
+        """Get a Reddit subreddit source (structured JSON API)."""
+        return RedditSource(subreddit=subreddit, sort=sort, max_items=max_items)
+
+    def github(self, mode: str = "trending", language: str = "", max_items: int = 30) -> GitHubSource:
+        """Get a GitHub source (trending repos or public events)."""
+        return GitHubSource(mode=mode, language=language, max_items=max_items)
+
+    def lobsters(self, feed: str = "hottest", tag: str = "", max_items: int = 30) -> LobstersSource:
+        """Get a Lobste.rs source (curated tech link aggregator)."""
+        return LobstersSource(feed=feed, tag=tag, max_items=max_items)
+
+    def devto(self, tag: str = "", state: str = "", max_items: int = 25) -> DevToSource:
+        """Get a DEV.to source (developer articles)."""
+        return DevToSource(tag=tag, state=state, max_items=max_items)
 
     def rsshub(self, route: str, name: str = "") -> RssSource:
         """Get any RSSHub route as a source.
@@ -150,8 +257,63 @@ class SourceRegistry:
             max_items=self.max_items_per_source,
         )
 
+    # ------------------------------------------------------------------
+    # Sources requiring API keys (free tiers)
+    # ------------------------------------------------------------------
+
+    def arxiv(self, query: str = "cat:cs.AI", max_items: int = 20) -> ArxivSource:
+        """Get an ArXiv paper source (free, no key)."""
+        return ArxivSource(query=query, max_items=max_items)
+
+    def newsapi(self, api_key: str, query: str = "", category: str = "", max_items: int = 25) -> NewsApiSource:
+        """Get a NewsAPI source (100 req/day free). Key: newsapi.org"""
+        return NewsApiSource(api_key=api_key, query=query, category=category, max_items=max_items)
+
+    def tavily(self, api_key: str, query: str = "", max_results: int = 10) -> TavilySource:
+        """Get a Tavily AI search source (1000 req/month free). Key: tavily.com"""
+        return TavilySource(api_key=api_key, query=query, max_results=max_results)
+
+    def serper(self, api_key: str, query: str = "", search_type: str = "search", num: int = 10) -> SerperSource:
+        """Get a Serper Google Search source (2500 req/month free). Key: serper.dev"""
+        return SerperSource(api_key=api_key, query=query, search_type=search_type, num=num)
+
+    def alphavantage(self, api_key: str, topics: str = "technology", tickers: str = "") -> AlphaVantageSource:
+        """Get an Alpha Vantage financial news source (25 req/day free). Key: alphavantage.co"""
+        return AlphaVantageSource(api_key=api_key, topics=topics, tickers=tickers)
+
+    # ------------------------------------------------------------------
+    # Custom feeds
+    # ------------------------------------------------------------------
+
     def add_feed(self, topic: str, url: str, name: str = "") -> None:
         """Add a custom feed to a topic."""
         if topic not in self.custom_feeds:
             self.custom_feeds[topic] = []
         self.custom_feeds[topic].append({"url": url, "name": name or url})
+
+    # ------------------------------------------------------------------
+    # Concurrent fetch helper
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    async def fetch_concurrent(sources: list[Source]) -> list[InfoItem]:
+        """Fetch from multiple sources concurrently, with error handling.
+
+        Returns all successfully fetched items. Failed sources are logged and skipped.
+        """
+
+        async def _fetch_one(src: Source) -> list[InfoItem]:
+            try:
+                items = await src.fetch()
+                return items
+            except Exception:
+                logger.warning("Failed to fetch from %s", src.name, exc_info=True)
+                return []
+            finally:
+                await src.close()
+
+        results = await asyncio.gather(*[_fetch_one(s) for s in sources])
+        all_items: list[InfoItem] = []
+        for items in results:
+            all_items.extend(items)
+        return all_items

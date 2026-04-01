@@ -7,12 +7,27 @@ import pytest
 from messageinfra.sources.registry import (
     ALL_TOPICS,
     CURATED_FEEDS,
+    NATIVE_SOURCES,
     SourceRegistry,
 )
+from messageinfra.sources.alphavantage import AlphaVantageSource
+from messageinfra.sources.arxiv import ArxivSource
 from messageinfra.sources.base import Source
+from messageinfra.sources.devto import DevToSource
+from messageinfra.sources.github import GitHubSource
 from messageinfra.sources.hackernews import HackerNewsSource
+from messageinfra.sources.lobsters import LobstersSource
+from messageinfra.sources.newsapi import NewsApiSource
+from messageinfra.sources.reddit import RedditSource
 from messageinfra.sources.rss import RssSource
 from messageinfra.sources.search import DuckDuckGoSource
+from messageinfra.sources.serper import SerperSource
+from messageinfra.sources.tavily import TavilySource
+
+
+def _count_keyless_native(topic: str) -> int:
+    """Count native sources for a topic that require no API key."""
+    return sum(1 for spec in NATIVE_SOURCES.get(topic, []) if "key" not in spec)
 
 
 # ---------------------------------------------------------------------------
@@ -50,14 +65,18 @@ class TestByTopics:
     def test_returns_sources_for_single_topic(self):
         reg = SourceRegistry()
         sources = reg.by_topics(["ai"])
-        assert len(sources) == len(CURATED_FEEDS["ai"])
+        expected = len(CURATED_FEEDS["ai"]) + _count_keyless_native("ai")
+        assert len(sources) == expected
         for s in sources:
             assert isinstance(s, Source)
 
     def test_returns_sources_for_multiple_topics(self):
         reg = SourceRegistry()
         sources = reg.by_topics(["ai", "tech"])
-        expected_count = len(CURATED_FEEDS["ai"]) + len(CURATED_FEEDS["tech"])
+        expected_count = (
+            len(CURATED_FEEDS["ai"]) + len(CURATED_FEEDS["tech"])
+            + _count_keyless_native("ai") + _count_keyless_native("tech")
+        )
         assert len(sources) == expected_count
 
     def test_deduplicates_urls_across_topics(self):
@@ -80,11 +99,14 @@ class TestByTopics:
         sources = reg.by_topics(["nonexistent_topic_xyz"])
         assert sources == []
 
-    def test_sources_are_rss_source_instances(self):
+    def test_sources_are_source_instances(self):
         reg = SourceRegistry()
         sources = reg.by_topics(["tech"])
         for s in sources:
-            assert isinstance(s, RssSource)
+            assert isinstance(s, Source)
+        # RSS portion should still be RssSource
+        rss_sources = [s for s in sources if isinstance(s, RssSource)]
+        assert len(rss_sources) == len(CURATED_FEEDS["tech"])
 
     def test_max_items_per_source_is_set(self):
         reg = SourceRegistry(max_items_per_source=15)
@@ -95,7 +117,8 @@ class TestByTopics:
     def test_source_names_from_curated_feeds(self):
         reg = SourceRegistry()
         sources = reg.by_topics(["ai"])
-        names = [s.name for s in sources]
+        rss_sources = [s for s in sources if isinstance(s, RssSource)]
+        names = [s.name for s in rss_sources]
         expected_names = [f["name"] for f in CURATED_FEEDS["ai"]]
         assert names == expected_names
 
@@ -115,10 +138,10 @@ class TestAllSources:
         """All curated feed URLs should appear in all_sources."""
         reg = SourceRegistry()
         sources = reg.all_sources()
-        source_urls = {s.url for s in sources}
+        rss_urls = {s.url for s in sources if isinstance(s, RssSource)}
         for topic_feeds in CURATED_FEEDS.values():
             for feed in topic_feeds:
-                assert feed["url"] in source_urls
+                assert feed["url"] in rss_urls
 
 
 # ---------------------------------------------------------------------------
@@ -176,20 +199,151 @@ class TestSearch:
 
 
 class TestReddit:
-    def test_returns_rss_source(self):
+    def test_returns_reddit_source(self):
         reg = SourceRegistry()
         src = reg.reddit("python")
-        assert isinstance(src, RssSource)
+        assert isinstance(src, RedditSource)
 
-    def test_reddit_url_correct(self):
+    def test_reddit_subreddit_correct(self):
         reg = SourceRegistry()
         src = reg.reddit("python")
-        assert src.url == "https://www.reddit.com/r/python/.rss"
+        assert src.subreddit == "python"
 
     def test_reddit_name_correct(self):
         reg = SourceRegistry()
         src = reg.reddit("python")
-        assert src.name == "reddit:r/python"
+        assert src.name == "reddit:r/python/hot"
+
+    def test_reddit_custom_sort(self):
+        reg = SourceRegistry()
+        src = reg.reddit("python", sort="top")
+        assert src.sort == "top"
+
+
+# ---------------------------------------------------------------------------
+# SourceRegistry.github
+# ---------------------------------------------------------------------------
+
+
+class TestGitHub:
+    def test_returns_github_source(self):
+        reg = SourceRegistry()
+        src = reg.github()
+        assert isinstance(src, GitHubSource)
+
+    def test_github_default_mode(self):
+        reg = SourceRegistry()
+        src = reg.github()
+        assert src.mode == "trending"
+
+    def test_github_with_language(self):
+        reg = SourceRegistry()
+        src = reg.github(language="python")
+        assert src.language == "python"
+
+    def test_github_events_mode(self):
+        reg = SourceRegistry()
+        src = reg.github(mode="events")
+        assert src.mode == "events"
+
+
+# ---------------------------------------------------------------------------
+# SourceRegistry.lobsters
+# ---------------------------------------------------------------------------
+
+
+class TestLobsters:
+    def test_returns_lobsters_source(self):
+        reg = SourceRegistry()
+        src = reg.lobsters()
+        assert isinstance(src, LobstersSource)
+
+    def test_lobsters_default_feed(self):
+        reg = SourceRegistry()
+        src = reg.lobsters()
+        assert src.feed == "hottest"
+
+    def test_lobsters_with_tag(self):
+        reg = SourceRegistry()
+        src = reg.lobsters(tag="python")
+        assert src.tag == "python"
+
+
+# ---------------------------------------------------------------------------
+# SourceRegistry.devto
+# ---------------------------------------------------------------------------
+
+
+class TestDevTo:
+    def test_returns_devto_source(self):
+        reg = SourceRegistry()
+        src = reg.devto()
+        assert isinstance(src, DevToSource)
+
+    def test_devto_with_tag(self):
+        reg = SourceRegistry()
+        src = reg.devto(tag="python")
+        assert src.tag == "python"
+
+    def test_devto_with_state(self):
+        reg = SourceRegistry()
+        src = reg.devto(state="rising")
+        assert src.state == "rising"
+
+
+# ---------------------------------------------------------------------------
+# SourceRegistry.arxiv
+# ---------------------------------------------------------------------------
+
+
+class TestArxiv:
+    def test_returns_arxiv_source(self):
+        reg = SourceRegistry()
+        src = reg.arxiv()
+        assert isinstance(src, ArxivSource)
+
+    def test_arxiv_default_query(self):
+        reg = SourceRegistry()
+        src = reg.arxiv()
+        assert src.query == "cat:cs.AI"
+
+    def test_arxiv_custom_query(self):
+        reg = SourceRegistry()
+        src = reg.arxiv(query="cat:cs.LG")
+        assert src.query == "cat:cs.LG"
+
+
+# ---------------------------------------------------------------------------
+# SourceRegistry — API key sources
+# ---------------------------------------------------------------------------
+
+
+class TestApiKeySources:
+    def test_newsapi(self):
+        reg = SourceRegistry()
+        src = reg.newsapi(api_key="test-key", query="AI")
+        assert isinstance(src, NewsApiSource)
+        assert src.api_key == "test-key"
+        assert src.query == "AI"
+
+    def test_tavily(self):
+        reg = SourceRegistry()
+        src = reg.tavily(api_key="tvly-test", query="AI agents")
+        assert isinstance(src, TavilySource)
+        assert src.api_key == "tvly-test"
+        assert src.query == "AI agents"
+
+    def test_serper(self):
+        reg = SourceRegistry()
+        src = reg.serper(api_key="serp-key", query="LLM", search_type="news")
+        assert isinstance(src, SerperSource)
+        assert src.search_type == "news"
+
+    def test_alphavantage(self):
+        reg = SourceRegistry()
+        src = reg.alphavantage(api_key="av-key", topics="technology", tickers="NVDA")
+        assert isinstance(src, AlphaVantageSource)
+        assert src.tickers == "NVDA"
 
 
 # ---------------------------------------------------------------------------

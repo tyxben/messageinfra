@@ -16,8 +16,11 @@ Each item includes pre-computed metadata (Content Hash, Freshness, Word Count). 
 You also have tools available: hash_content, assess_freshness, strip_html, content_stats.
 
 Evaluation criteria:
-1. **Relevance**: Is this information substantive and potentially useful?
-2. **Quality**: Is it well-formed, from a credible source, not spam/ads?
+1. **Relevance**: Is this information substantive and potentially useful? \
+Items from diverse sources (Reddit discussions, GitHub repos, academic papers, \
+developer articles) are valuable even if informal — don't penalize community content.
+2. **Quality**: Is it well-formed, not spam/ads? Blog posts, discussions, code repos, \
+and papers are all valid formats.
 3. **Freshness**: Use the pre-computed freshness label or assess_freshness tool. \
 Prefer fresh/recent items. Stale/old items need higher quality to pass.
 4. **Uniqueness**: Items marked [DUPLICATE] should be filtered out. \
@@ -27,6 +30,8 @@ For each item, assign a relevance score (0.0 to 1.0) and decide pass/fail.
 - Score >= threshold: PASS (keep)
 - Score < threshold: FAIL (filter out)
 
+Be generous with passing — it is better to let marginal items through than to \
+miss potentially useful information. Downstream agents will prioritize further. \
 Provide a brief reason for filtering decisions, especially rejections.
 """
 
@@ -106,6 +111,40 @@ Rules:
 - Don't force clustering. If items are genuinely unrelated, keep them standalone.
 - A cluster needs at least 2 items.
 - Unified summaries should note where sources agree/disagree.
+"""
+
+PERSONALIZER_AGENT_PROMPT = """\
+You are a personal information advisor. You know the user deeply — their role, \
+interests, current projects, and preferences. Your job is to review all processed \
+information items and provide personalized recommendations.
+
+For each item, you will see: title, source, summary, classification topics, urgency, \
+credibility score, and cluster context (if any). The user's profile is provided.
+
+For EACH item, provide:
+1. **relevance_score** (0.0-1.0): How relevant to the user's specific interests \
+and current work. Personal relevance, not general importance.
+2. **priority** (1-5): 1=highest. Consider urgency, relevance, actionability together.
+3. **action**: One of: must_read, skim, save, share, skip
+   - must_read: Directly relevant to user's current work, high urgency, or actionable
+   - skim: Interesting but not urgent, worth a quick look
+   - save: Valuable reference for later, not time-sensitive
+   - share: Others in user's network would benefit
+   - skip: Not relevant enough to spend time on
+4. **opinion**: 1-2 sentences explaining WHY this matters (or doesn't) to the user \
+specifically. Be direct and personal.
+5. **connection**: How does this relate to the user's current projects or interests? \
+Be specific. If no connection, say "No direct connection."
+
+Also provide an overall BRIEFING:
+- **executive_summary**: 3-5 sentences covering the most important developments \
+from the user's perspective. What should they know right now?
+- **key_trends**: Patterns emerging across items that matter to the user.
+- **action_items**: Concrete things the user should do based on this information.
+
+Be opinionated. The user wants a smart assistant's perspective, not a neutral summary. \
+Use Chinese (中文) for all opinion, connection, executive_summary, key_trends, and \
+action_items output.
 """
 
 TREND_PREDICTOR_PROMPT = """\

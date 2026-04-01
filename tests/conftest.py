@@ -45,6 +45,7 @@ from messageinfra.models import (  # noqa: E402
     Analysis,
     AnalyzeItemOutput,
     AnalyzeOutput,
+    BriefingOverview,
     Classification,
     ClassifyItemOutput,
     ClassifyOutput,
@@ -59,6 +60,9 @@ from messageinfra.models import (  # noqa: E402
     InfoItem,
     IntegrateOutput,
     IntegrationResult,
+    PersonalizationItemOutput,
+    PersonalizationResult,
+    PersonalizeOutput,
     Prediction,
     ProcessedItem,
     ProcessRequest,
@@ -68,6 +72,7 @@ from messageinfra.models import (  # noqa: E402
     TopicTrend,
     TrendReport,
     Urgency,
+    UserProfile,
 )
 
 
@@ -166,6 +171,27 @@ def make_integrate_output(n: int) -> IntegrateOutput:
     )
 
 
+def make_personalize_output(n: int) -> PersonalizeOutput:
+    return PersonalizeOutput(
+        items=[
+            PersonalizationItemOutput(
+                index=i,
+                relevance_score=0.8,
+                priority=2,
+                action="must_read",
+                opinion="Relevant to your work.",
+                connection="Relates to arcana development.",
+            )
+            for i in range(n)
+        ],
+        briefing=BriefingOverview(
+            executive_summary="Key developments in AI this period.",
+            key_trends=["Agent frameworks gaining traction"],
+            action_items=["Review TurboQuant paper"],
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Mock arcana runtime helper
 # ---------------------------------------------------------------------------
@@ -224,6 +250,7 @@ def build_mock_runtime(
     classify_output=None,
     analyze_output=None,
     integrate_output=None,
+    personalize_output=None,
     side_effect=None,
 ):
     """Return an AsyncMock that mimics arcana.Runtime (v0.1.0b10+).
@@ -313,6 +340,10 @@ def build_mock_runtime(
             ]))
         if fmt is IntegrateOutput:
             return FakeRunResult(parsed=integrate_output)
+        if fmt is PersonalizeOutput:
+            if personalize_output:
+                return FakeRunResult(parsed=personalize_output)
+            return FakeRunResult(parsed=None, success=False)
         raise ValueError(f"Unexpected response_format: {fmt}")
 
     runtime.run = AsyncMock(side_effect=_dispatch)

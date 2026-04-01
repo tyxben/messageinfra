@@ -39,6 +39,14 @@ CREATE TABLE IF NOT EXISTS memory (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS feedback (
+    item_id TEXT PRIMARY KEY,
+    useful INTEGER NOT NULL,
+    comment TEXT DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_useful ON feedback(useful);
 """
 
 MAX_QUERY_LIMIT = 1000
@@ -239,6 +247,38 @@ class Storage:
         )
         row = await cursor.fetchone()
         return row[0] if row else None
+
+    # Feedback helpers
+    async def mark_feedback(self, item_id: str, useful: bool, comment: str = "") -> None:
+        """Record user feedback on an item."""
+        await self.db.execute(
+            "INSERT OR REPLACE INTO feedback (item_id, useful, comment) VALUES (?, ?, ?)",
+            (item_id, int(useful), comment),
+        )
+        await self.db.commit()
+
+    async def recent_feedback(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Get recent feedback with item titles for few-shot examples."""
+        limit = min(max(limit, 1), 100)
+        cursor = await self.db.execute(
+            """SELECT f.item_id, f.useful, f.comment, i.title, i.summary_short, i.topics_json
+            FROM feedback f
+            LEFT JOIN items i ON f.item_id = i.id
+            ORDER BY f.created_at DESC LIMIT ?""",
+            (limit,),
+        )
+        rows = await cursor.fetchall()
+        return [
+            {
+                "item_id": r[0],
+                "useful": bool(r[1]),
+                "comment": r[2],
+                "title": r[3] or "",
+                "summary": r[4] or "",
+                "topics": json.loads(r[5]) if r[5] else [],
+            }
+            for r in rows
+        ]
 
     async def memory_set(self, key: str, value: str) -> None:
         now = datetime.now(timezone.utc).isoformat()

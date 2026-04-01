@@ -27,6 +27,7 @@ class RssSource(Source):
         self._name = source_name or f"rss:{url}"
         self.max_items = max_items
         self._client: httpx.AsyncClient | None = None
+        self._follow_redirects = True
 
     @property
     def name(self) -> str:
@@ -35,7 +36,7 @@ class RssSource(Source):
     async def fetch(self) -> list[InfoItem]:
         try:
             if self._client is None:
-                self._client = httpx.AsyncClient(timeout=15)
+                self._client = httpx.AsyncClient(timeout=15, follow_redirects=True)
             resp = await self._client.get(self.url)
             resp.raise_for_status()
         except httpx.HTTPError as e:

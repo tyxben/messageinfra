@@ -13,6 +13,7 @@ dependencies = [
     "feedparser>=6.0",
     "httpx>=0.25",
     "aiosqlite>=0.19",
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]

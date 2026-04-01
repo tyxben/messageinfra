@@ -265,3 +265,46 @@ class TestStorageMemory:
             await store.memory_set("uni", "\u4f60\u597d\U0001f600")
             val = await store.memory_get("uni")
             assert val == "\u4f60\u597d\U0001f600"
+
+
+# ---------------------------------------------------------------------------
+# Feedback helpers
+# ---------------------------------------------------------------------------
+
+
+class TestFeedback:
+    async def test_mark_feedback_useful(self, tmp_db_path):
+        async with Storage(tmp_db_path) as s:
+            await s.mark_feedback("item-1", useful=True, comment="great")
+            fb = await s.recent_feedback(limit=10)
+            assert len(fb) == 1
+            assert fb[0]["item_id"] == "item-1"
+            assert fb[0]["useful"] is True
+            assert fb[0]["comment"] == "great"
+
+    async def test_mark_feedback_not_useful(self, tmp_db_path):
+        async with Storage(tmp_db_path) as s:
+            await s.mark_feedback("item-2", useful=False)
+            fb = await s.recent_feedback()
+            assert fb[0]["useful"] is False
+
+    async def test_mark_feedback_overwrites(self, tmp_db_path):
+        async with Storage(tmp_db_path) as s:
+            await s.mark_feedback("item-1", useful=True)
+            await s.mark_feedback("item-1", useful=False, comment="changed mind")
+            fb = await s.recent_feedback()
+            assert len(fb) == 1
+            assert fb[0]["useful"] is False
+            assert fb[0]["comment"] == "changed mind"
+
+    async def test_recent_feedback_empty(self, tmp_db_path):
+        async with Storage(tmp_db_path) as s:
+            fb = await s.recent_feedback()
+            assert fb == []
+
+    async def test_recent_feedback_limit(self, tmp_db_path):
+        async with Storage(tmp_db_path) as s:
+            for i in range(10):
+                await s.mark_feedback(f"item-{i}", useful=True)
+            fb = await s.recent_feedback(limit=3)
+            assert len(fb) == 3

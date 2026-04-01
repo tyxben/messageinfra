@@ -31,12 +31,14 @@ from .agents import (
     CREDIBILITY_AGENT_PROMPT,
     FILTER_AGENT_PROMPT,
     INTEGRATOR_AGENT_PROMPT,
+    PERSONALIZER_AGENT_PROMPT,
     SUMMARIZER_AGENT_PROMPT,
 )
 from .config import Config
 from .models import (
     Analysis,
     AnalyzeOutput,
+    BriefingOverview,
     Classification,
     ClassifyOutput,
     Credibility,
@@ -47,12 +49,16 @@ from .models import (
     InfoItem,
     IntegrateOutput,
     IntegrationResult,
+    PersonalizeOutput,
+    PersonalizationResult,
     ProcessedItem,
     ProcessRequest,
     ProcessResponse,
     ProcessStats,
     SummarizeOutput,
+    UserProfile,
 )
+from .profile import load_profile, profile_to_prompt
 from .tools import build_tools
 
 logger = logging.getLogger(__name__)
@@ -161,9 +167,16 @@ def _assess_freshness(ts: datetime) -> str:
 class Pipeline:
     """Information processing pipeline using arcana agent team."""
 
-    def __init__(self, config: Config | None = None) -> None:
+    def __init__(self, config: Config | None = None, profile: UserProfile | None = None) -> None:
         self.config = config or Config()
         self._runtime: arcana.Runtime | None = None
+        self._profile = profile
+
+    @property
+    def profile(self) -> UserProfile | None:
+        if self._profile is None:
+            self._profile = load_profile(self.config.profile_path or None)
+        return self._profile
 
     @property
     def runtime(self) -> arcana.Runtime:
@@ -235,12 +248,28 @@ class Pipeline:
                 if integrations and j < len(integrations):
                     processed[proc_idx].integration = integrations[j]
 
+        # Stage 3: Personalize (after all other stages, sees full context)
+        briefing = None
+        if (
+            passed_items
+            and not request.skip_personalization
+            and self.profile is not None
+            and self._has_budget()
+        ):
+            personalizations, briefing = await self._personalize(
+                [processed[idx] for idx, _ in passed_items]
+            )
+            for j, (proc_idx, _) in enumerate(passed_items):
+                if personalizations and j < len(personalizations):
+                    processed[proc_idx].personalization = personalizations[j]
+
         elapsed_ms = int((time.monotonic() - start) * 1000)
         passed_count = sum(1 for p in processed if p.filter_result.passed)
 
         return ProcessResponse(
             status="completed",
             results=processed,
+            briefing=briefing,
             stats=ProcessStats(
                 total=len(items),
                 filtered_in=passed_count,
@@ -462,6 +491,81 @@ class Pipeline:
         except Exception:
             logger.exception("Integrator agent failed, using defaults")
             return [IntegrationResult() for _ in items]
+
+    async def _personalize(
+        self, items: list[ProcessedItem]
+    ) -> tuple[list[PersonalizationResult], BriefingOverview | None]:
+        """Personalization stage — single call with all items + user profile."""
+        profile_text = profile_to_prompt(self.profile)
+        items_text = self._enrich_processed_items_text(items)
+
+        goal = (
+            f"Review the following {len(items)} processed information items and provide "
+            f"personalized recommendations.\n\n"
+            f"{profile_text}\n\n"
+            f"## Items\n\n{items_text}"
+        )
+
+        try:
+            result = await self.runtime.run(
+                goal,
+                system=PERSONALIZER_AGENT_PROMPT,
+                response_format=PersonalizeOutput,
+                on_parse_error=_fix_parse_error,
+            )
+            if not result.success or result.parsed is None:
+                raise RuntimeError("Personalizer agent failed")
+
+            result_map = {item.index: item for item in result.parsed.items}
+            personalizations = []
+            for i in range(len(items)):
+                if i in result_map:
+                    r = result_map[i]
+                    personalizations.append(PersonalizationResult(
+                        relevance_score=r.relevance_score,
+                        priority=r.priority,
+                        action=r.action,
+                        opinion=r.opinion,
+                        connection=r.connection,
+                    ))
+                else:
+                    personalizations.append(PersonalizationResult())
+
+            return personalizations, result.parsed.briefing
+        except Exception:
+            logger.exception("Personalizer agent failed, using defaults")
+            return [PersonalizationResult() for _ in items], None
+
+    def _enrich_processed_items_text(self, items: list[ProcessedItem]) -> str:
+        """Format ProcessedItems with their full pipeline context for the personalizer."""
+        parts = []
+        for i, pi in enumerate(items):
+            clean = _preprocess_content(pi.original.content)
+            lines = [
+                f"[Item {i}]",
+                f"Title: {pi.original.title}",
+                f"Source: {pi.original.source}",
+                f"URL: {pi.original.url}",
+            ]
+            if pi.classification:
+                c = pi.classification
+                lines.append(f"Topics: {c.topics}")
+                lines.append(f"Urgency: {c.urgency.value}")
+                lines.append(f"Type: {c.info_type.value}")
+            if pi.analysis:
+                a = pi.analysis
+                if a.summary_short:
+                    lines.append(f"Summary: {a.summary_short}")
+                lines.append(f"Sentiment: {a.sentiment.value}")
+                lines.append(f"Credibility: {a.credibility.score} ({a.credibility.level})")
+            if pi.integration and pi.integration.cluster_id:
+                lines.append(f"Cluster: {pi.integration.cluster_id}")
+                if pi.integration.unified_summary:
+                    lines.append(f"Cluster Summary: {pi.integration.unified_summary}")
+            if not pi.analysis or not pi.analysis.summary_short:
+                lines.append(f"Content: {clean[:300]}")
+            parts.append("\n".join(lines))
+        return "\n---\n".join(parts)
 
     @staticmethod
     def _format_items(items: list[InfoItem]) -> str:

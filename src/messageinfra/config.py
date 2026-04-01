@@ -62,6 +62,12 @@ class Config(BaseModel):
     # Extra provider API keys keyed by provider name
     extra_providers: dict[str, str] = Field(default_factory=dict)
 
+    # Source API keys (free-tier services that require auth)
+    source_keys: dict[str, str] = Field(default_factory=dict)
+
+    # Path to user profile YAML (empty = auto-detect)
+    profile_path: str = ""
+
     @classmethod
     def from_env(cls, env_file: str | None = None, **overrides: Any) -> Config:
         """Create config from .env file + environment variables.
@@ -99,10 +105,27 @@ class Config(BaseModel):
             if key.startswith(prefix) and val:
                 extra[key[len(prefix) :].lower()] = val
 
+        # Source API keys — auto-detect from env
+        source_keys: dict[str, str] = {}
+        _source_env_map = {
+            "newsapi": "NEWSAPI_API_KEY",
+            "tavily": "TAVILY_API_KEY",
+            "serper": "SERPER_API_KEY",
+            "alphavantage": "ALPHAVANTAGE_API_KEY",
+        }
+        for name, env_var in _source_env_map.items():
+            val = os.environ.get(env_var, "")
+            if val:
+                source_keys[name] = val
+
+        profile_path = os.environ.get("MESSAGEINFRA_PROFILE", "")
+
         return cls(
             provider=ProviderConfig(name=provider_name, api_key=provider_key),
             storage=StorageConfig(db_path=db_path),
             extra_providers=extra,
+            source_keys=source_keys,
+            profile_path=profile_path,
             **overrides,
         )
 
