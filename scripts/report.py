@@ -24,6 +24,7 @@ from messageinfra.config import Config
 from messageinfra.models import ProcessRequest, ProcessResponse, ProcessedItem
 from messageinfra.pipeline import Pipeline
 from messageinfra.profile import load_profile
+from messageinfra.prefilter import prefilter_items, dedup_items
 from messageinfra.sources.registry import SourceRegistry
 
 # UI text i18n
@@ -104,6 +105,12 @@ async def fetch_items(cfg: Config, topics: list[str]) -> list:
     print(f"  Fetching from {len(sources)} sources...", flush=True)
     items = await SourceRegistry.fetch_concurrent(sources)
     print(f"  Fetched {len(items)} items")
+    # Dedup by content hash
+    before = len(items)
+    items = dedup_items(items)
+    deduped = before - len(items)
+    if deduped:
+        print(f"  Deduped {deduped} items ({before} → {len(items)})")
     # Shuffle so no single source dominates the batch
     random.shuffle(items)
     return items
@@ -112,7 +119,12 @@ async def fetch_items(cfg: Config, topics: list[str]) -> list:
 async def process_items(cfg: Config, items: list, profile=None) -> ProcessResponse:
     """Run items through the pipeline."""
     pipeline = Pipeline(cfg, profile=profile)
-    request = ProcessRequest(items=items, filter_threshold=0.25)
+    # Pre-filter by keywords (free, fast) before expensive LLM processing
+    if profile and hasattr(profile, 'interests') and profile.interests:
+        items, skipped = prefilter_items(items, profile, max_items=60)
+        if skipped:
+            print(f"  Pre-filtered: {len(items)} relevant, {len(skipped)} skipped by keywords")
+    request = ProcessRequest(items=items, filter_threshold=0.25, skip_integration=True)
 
     print(f"  Processing {len(items)} items through pipeline...", flush=True)
     response = await pipeline.process(request)

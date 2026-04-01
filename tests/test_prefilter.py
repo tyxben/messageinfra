@@ -1,0 +1,94 @@
+"""Tests for messageinfra.prefilter — keyword pre-filter and dedup."""
+
+import pytest
+from messageinfra.models import InfoItem, UserProfile
+from messageinfra.prefilter import prefilter_items, dedup_items
+
+
+class TestPrefilterItems:
+    def _make_profile(self):
+        return UserProfile(
+            interests=[
+                {"topic": "AI agents", "weight": 1.0, "note": "building arcana framework"},
+                {"topic": "Python", "weight": 0.7},
+            ],
+            current_focus=["arcana v0.2"],
+            preferred_sources=["Hacker News"],
+        )
+
+    def test_no_profile_keeps_all(self):
+        items = [InfoItem(source="test", content=f"item {i}") for i in range(10)]
+        keep, skip = prefilter_items(items, profile=None, max_items=5)
+        assert len(keep) == 5
+        assert len(skip) == 5
+
+    def test_relevant_items_kept(self):
+        profile = self._make_profile()
+        items = [
+            InfoItem(source="test", content="New AI agent framework released", title="AI Agents"),
+            InfoItem(source="test", content="Recipe for chocolate cake", title="Cooking"),
+            InfoItem(source="test", content="Python asyncio tutorial", title="Python"),
+        ]
+        keep, skip = prefilter_items(items, profile, max_items=10)
+        assert any("AI" in i.title for i in keep)
+        assert any("Python" in i.title for i in keep)
+
+    def test_irrelevant_items_skipped(self):
+        profile = self._make_profile()
+        items = [
+            InfoItem(source="test", content="Football match results today"),
+            InfoItem(source="test", content="New cooking show on TV"),
+        ] + [InfoItem(source="test", content="AI agents tool use pattern with Python", title=f"AI {i}") for i in range(5)]
+        keep, skip = prefilter_items(items, profile, max_items=5)
+        # AI items should be kept, cooking/football should be lower priority
+        kept_titles = " ".join(i.title or i.content for i in keep)
+        assert "AI" in kept_titles
+
+    def test_preferred_source_bonus(self):
+        profile = self._make_profile()
+        items = [
+            InfoItem(source="hackernews:top", content="Some tech news"),
+            InfoItem(source="random_blog", content="Some tech news"),
+        ]
+        keep, _ = prefilter_items(items, profile, max_items=10)
+        # Both may be kept, but HN should score higher
+
+    def test_max_items_limit(self):
+        profile = self._make_profile()
+        items = [InfoItem(source="test", content=f"AI agent item {i}", title=f"AI {i}") for i in range(100)]
+        keep, skip = prefilter_items(items, profile, max_items=20)
+        assert len(keep) <= 20
+
+    def test_empty_items(self):
+        keep, skip = prefilter_items([], profile=None)
+        assert keep == []
+        assert skip == []
+
+
+class TestDedupItems:
+    def test_removes_exact_duplicates(self):
+        items = [
+            InfoItem(source="a", content="Same content here"),
+            InfoItem(source="b", content="Same content here"),
+            InfoItem(source="c", content="Different content"),
+        ]
+        result = dedup_items(items)
+        assert len(result) == 2
+
+    def test_keeps_unique_items(self):
+        items = [InfoItem(source="test", content=f"Unique {i}") for i in range(5)]
+        result = dedup_items(items)
+        assert len(result) == 5
+
+    def test_empty_list(self):
+        assert dedup_items([]) == []
+
+    def test_with_existing_seen_hashes(self):
+        items = [
+            InfoItem(source="test", content="New item"),
+            InfoItem(source="test", content="Already seen"),
+        ]
+        seen = {items[1].content_hash}
+        result = dedup_items(items, seen_hashes=seen)
+        assert len(result) == 1
+        assert result[0].content == "New item"

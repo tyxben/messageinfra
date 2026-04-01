@@ -317,7 +317,7 @@ class Pipeline:
     # Batch helper — splits items into chunks, runs via run_batch
     # ------------------------------------------------------------------
 
-    BATCH_SIZE = 3  # Items per LLM call — small enough for DeepSeek JSON reliability
+    BATCH_SIZE = 8  # Items per LLM call — balanced for cost vs reliability
 
     def _chunk_items(self, items: list[InfoItem]) -> list[list[InfoItem]]:
         """Split items into small batches."""
