@@ -492,46 +492,67 @@ class Pipeline:
             logger.exception("Integrator agent failed, using defaults")
             return [IntegrationResult() for _ in items]
 
+    PERSONALIZE_BATCH = 15  # Items per personalizer call — small enough for DeepSeek
+
     async def _personalize(
         self, items: list[ProcessedItem]
     ) -> tuple[list[PersonalizationResult], BriefingOverview | None]:
-        """Personalization stage — single call with all items + user profile."""
+        """Personalization stage — batched calls for reliability."""
         profile_text = profile_to_prompt(self.profile)
-        items_text = self._enrich_processed_items_text(items)
 
-        goal = (
-            f"Review the following {len(items)} processed information items and provide "
-            f"personalized recommendations.\n\n"
-            f"{profile_text}\n\n"
-            f"## Items\n\n{items_text}"
-        )
+        # Split into chunks for reliable structured output
+        chunks = [items[i:i + self.PERSONALIZE_BATCH]
+                  for i in range(0, len(items), self.PERSONALIZE_BATCH)]
+
+        tasks = []
+        for chunk_idx, chunk in enumerate(chunks):
+            # Re-index within chunk (0-based)
+            items_text = self._enrich_processed_items_text(chunk)
+            is_first = chunk_idx == 0
+            goal = (
+                f"Review the following {len(chunk)} processed information items and provide "
+                f"personalized recommendations.\n\n"
+                f"{profile_text}\n\n"
+                f"## Items\n\n{items_text}"
+            )
+            tasks.append({
+                "goal": goal,
+                "system": PERSONALIZER_AGENT_PROMPT,
+                "response_format": PersonalizeOutput,
+                "on_parse_error": _fix_parse_error,
+            })
 
         try:
-            result = await self.runtime.run(
-                goal,
-                system=PERSONALIZER_AGENT_PROMPT,
-                response_format=PersonalizeOutput,
-                on_parse_error=_fix_parse_error,
-            )
-            if not result.success or result.parsed is None:
-                raise RuntimeError("Personalizer agent failed")
+            batch_result = await self.runtime.run_batch(tasks, concurrency=len(tasks))
 
-            result_map = {item.index: item for item in result.parsed.items}
-            personalizations = []
-            for i in range(len(items)):
-                if i in result_map:
-                    r = result_map[i]
-                    personalizations.append(PersonalizationResult(
-                        relevance_score=r.relevance_score,
-                        priority=r.priority,
-                        action=r.action,
-                        opinion=r.opinion,
-                        connection=r.connection,
-                    ))
+            all_personalizations: list[PersonalizationResult] = []
+            briefing = None
+
+            for chunk_idx, (chunk, run_result) in enumerate(zip(chunks, batch_result.results)):
+                if run_result.success and run_result.parsed is not None:
+                    result_map = {item.index: item for item in run_result.parsed.items}
+                    for i in range(len(chunk)):
+                        if i in result_map:
+                            r = result_map[i]
+                            all_personalizations.append(PersonalizationResult(
+                                relevance_score=r.relevance_score,
+                                priority=r.priority,
+                                action=r.action,
+                                opinion=r.opinion,
+                                connection=r.connection,
+                            ))
+                        else:
+                            all_personalizations.append(PersonalizationResult())
+                    # Use briefing from the first successful chunk
+                    if briefing is None and run_result.parsed.briefing:
+                        b = run_result.parsed.briefing
+                        if b.executive_summary or b.key_trends or b.action_items:
+                            briefing = b
                 else:
-                    personalizations.append(PersonalizationResult())
+                    logger.warning("Personalizer batch %d failed", chunk_idx)
+                    all_personalizations.extend(PersonalizationResult() for _ in chunk)
 
-            return personalizations, result.parsed.briefing
+            return all_personalizations, briefing
         except Exception:
             logger.exception("Personalizer agent failed, using defaults")
             return [PersonalizationResult() for _ in items], None

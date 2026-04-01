@@ -62,10 +62,11 @@ person, org, location, date, amount, product, event.
 2. **Sentiment**: positive, negative, or neutral — based on overall tone.
 3. **Intent**: What is the purpose? (inform, persuade, request_action, alert, discuss, advertise)
 4. **Summary**:
-   - summary_short: One sentence capturing the key point.
-   - summary_long: A paragraph with main points and context.
+   - summary_short: One sentence capturing the key point. Use Chinese (中文).
+   - summary_long: A paragraph with main points and context. Use Chinese (中文).
 
-Be factual — do not add information not present in the original.
+Be factual — do not add information not present in the original. \
+Write summary_short and summary_long in Chinese (中文).
 """
 
 CREDIBILITY_AGENT_PROMPT = """\
@@ -75,11 +76,10 @@ and reliability of each information item.
 For each item, assess:
 - **score**: 0.0 (certainly false) to 1.0 (verified fact)
 - **level**: one of: verified, likely_true, uncertain, suspicious, likely_false
-- **source_reputation**: assess the source reliability
-- **evidence_quality**: what evidence supports or contradicts the claims?
-- **red_flags**: list any warning signs (sensational language, no sources cited, \
-extraordinary claims without evidence, emotional manipulation, clickbait)
-- **reasoning**: explain your assessment
+- **source_reputation**: assess the source reliability (Chinese 中文)
+- **evidence_quality**: what evidence supports or contradicts the claims? (Chinese 中文)
+- **red_flags**: list any warning signs in Chinese (中文)
+- **reasoning**: explain your assessment in Chinese (中文)
 
 Guidelines:
 - verified (0.9-1.0): Confirmed by multiple reputable sources
