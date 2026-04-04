@@ -19,6 +19,7 @@ from messageinfra.models import (
     ProcessRequest,
     ProcessResponse,
     SummarizeOutput,
+    UserProfile,
 )
 from messageinfra.pipeline import AsyncTaskManager, Pipeline
 
@@ -308,28 +309,6 @@ class TestPipelineFallbacks:
 
 
 # ---------------------------------------------------------------------------
-# Pipeline._format_items
-# ---------------------------------------------------------------------------
-
-
-class TestFormatItems:
-    def test_format_single_item(self):
-        items = [make_item(source="rss", title="T", content="C")]
-        text = Pipeline._format_items(items)
-        assert "[Item 0]" in text
-        assert "Source: rss" in text
-        assert "Content: C" in text
-
-    def test_format_multiple_items(self):
-        items = [make_item(content=f"item {i}") for i in range(3)]
-        text = Pipeline._format_items(items)
-        assert "[Item 0]" in text
-        assert "[Item 1]" in text
-        assert "[Item 2]" in text
-        assert "---" in text
-
-
-# ---------------------------------------------------------------------------
 # Pipeline.runtime property
 # ---------------------------------------------------------------------------
 
@@ -446,3 +425,123 @@ class TestAsyncTaskManager:
         second = tm.poll(task_id)
         # Result was popped from _results, task no longer in _tasks
         assert second is None
+
+
+# ---------------------------------------------------------------------------
+# Pipeline.process — prefilter integration (dedup + keyword)
+# ---------------------------------------------------------------------------
+
+
+class TestPrefilterIntegration:
+    async def test_skip_prefilter_flag(self):
+        """When skip_prefilter=True, duplicate items are preserved."""
+        items = [
+            make_item(content="identical content"),
+            make_item(content="identical content"),
+            make_item(content="identical content"),
+        ]
+        runtime = build_mock_runtime(
+            filter_output=make_filter_output(3, passed=True, score=0.6),
+            classify_output=make_classify_output(3),
+            analyze_output=make_analyze_output(3),
+            integrate_output=make_integrate_output(3),
+        )
+        p = _pipeline_with_mock(runtime)
+        req = ProcessRequest(items=items, skip_prefilter=True)
+        resp = await p.process(req)
+
+        assert resp.stats.total == 3
+
+    async def test_dedup_removes_duplicates(self):
+        """Dedup removes one duplicate, keeping 2 unique items."""
+        items = [
+            make_item(content="same"),
+            make_item(content="same"),
+            make_item(content="different"),
+        ]
+        runtime = build_mock_runtime(
+            filter_output=make_filter_output(2, passed=True, score=0.7),
+            classify_output=make_classify_output(2),
+            analyze_output=make_analyze_output(2),
+            integrate_output=make_integrate_output(2),
+        )
+        p = _pipeline_with_mock(runtime)
+        resp = await p.process(ProcessRequest(items=items))
+
+        assert resp.stats.total == 2
+
+    async def test_dedup_removes_all_but_one(self):
+        """Three identical items collapse to one after dedup."""
+        items = [
+            make_item(content="all the same"),
+            make_item(content="all the same"),
+            make_item(content="all the same"),
+        ]
+        runtime = build_mock_runtime(
+            filter_output=make_filter_output(1, passed=True, score=0.7),
+            classify_output=make_classify_output(1),
+            analyze_output=make_analyze_output(1),
+            integrate_output=make_integrate_output(1),
+        )
+        p = _pipeline_with_mock(runtime)
+        resp = await p.process(ProcessRequest(items=items))
+
+        assert resp.stats.total == 1
+
+    async def test_prefilter_with_profile_drops_irrelevant(self):
+        """Keyword prefilter with a specific profile drops unrelated items."""
+        items = [
+            make_item(content=f"weather report about rain today {i}") for i in range(4)
+        ]
+        runtime = build_mock_runtime(
+            filter_output=make_filter_output(4, passed=True, score=0.7),
+            classify_output=make_classify_output(4),
+            analyze_output=make_analyze_output(4),
+            integrate_output=make_integrate_output(4),
+        )
+        p = _pipeline_with_mock(runtime)
+        p._profile = UserProfile(
+            name="Researcher",
+            interests=[{"topic": "quantum computing", "weight": 0.9}],
+            current_focus=["superconducting qubits"],
+        )
+        resp = await p.process(ProcessRequest(items=items))
+
+        # Items don't match any quantum computing keywords, so some get dropped.
+        # Backfill may keep max_items//2 items, but total should be less than 4.
+        assert resp.stats.total < len(items)
+
+    async def test_prefilter_without_profile_keeps_all(self):
+        """With _profile=None (default), prefilter only does dedup — unique items are all kept."""
+        items = [make_item(content=f"unique content {i}") for i in range(5)]
+        runtime = build_mock_runtime(
+            filter_output=make_filter_output(5, passed=True, score=0.7),
+            classify_output=make_classify_output(5),
+            analyze_output=make_analyze_output(5),
+            integrate_output=make_integrate_output(5),
+        )
+        p = _pipeline_with_mock(runtime)
+        # _profile is None by default (monkeypatch blocks load_profile)
+        assert p._profile is None
+        resp = await p.process(ProcessRequest(items=items))
+
+        assert resp.stats.total == 5
+
+    async def test_prefilter_drops_all_items_gracefully(self):
+        """When prefilter removes every item, pipeline returns gracefully with no crash."""
+        # Use a single item so max_items=1, max_items//2=0, no backfill occurs
+        items = [make_item(content="boring weather forecast")]
+        runtime = build_mock_runtime(
+            filter_output=make_filter_output(0, passed=True, score=0.7),
+        )
+        p = _pipeline_with_mock(runtime)
+        p._profile = UserProfile(
+            name="Specialist",
+            interests=[{"topic": "quantum computing", "weight": 0.9}],
+            current_focus=["superconducting qubits"],
+        )
+        resp = await p.process(ProcessRequest(items=items))
+
+        assert resp.stats.total == 0
+        assert resp.results == []
+        assert resp.status == "completed"

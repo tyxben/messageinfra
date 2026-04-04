@@ -17,6 +17,7 @@ from messageinfra.models import (
     ProcessRequest,
     ProcessResponse,
     ProcessStats,
+    TrendReport,
 )
 from messageinfra.scheduler import Scheduler
 
@@ -326,11 +327,15 @@ class TestGetDigest:
 
         scheduler = Scheduler(storage_path=tmp_db_path)
 
-        with patch.object(
-            scheduler._storage,
-            "recent_items",
-            new_callable=AsyncMock,
-            return_value=recent_items,
+        with (
+            patch.object(
+                scheduler._storage,
+                "recent_items",
+                new_callable=AsyncMock,
+                return_value=recent_items,
+            ),
+            patch.object(scheduler._trend, "analyze_trends", new_callable=AsyncMock, return_value=TrendReport(period_hours=24, total_items=0)),
+            patch.object(scheduler._trend, "detect_emerging_topics", new_callable=AsyncMock, return_value=[]),
         ):
             digest = await scheduler.get_digest(hours=24)
 
@@ -340,6 +345,7 @@ class TestGetDigest:
         assert "by_source" in digest
         assert "items" in digest
         assert "hours" in digest
+        assert "trends" in digest
         assert digest["hours"] == 24
         assert digest["total_items"] == 1
         assert digest["by_topic"]["ai"] == 1
@@ -352,11 +358,15 @@ class TestGetDigest:
         """get_digest() with no items returns zeroed-out summary."""
         scheduler = Scheduler(storage_path=tmp_db_path)
 
-        with patch.object(
-            scheduler._storage,
-            "recent_items",
-            new_callable=AsyncMock,
-            return_value=[],
+        with (
+            patch.object(
+                scheduler._storage,
+                "recent_items",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+            patch.object(scheduler._trend, "analyze_trends", new_callable=AsyncMock, return_value=TrendReport(period_hours=24, total_items=0)),
+            patch.object(scheduler._trend, "detect_emerging_topics", new_callable=AsyncMock, return_value=[]),
         ):
             digest = await scheduler.get_digest()
 
@@ -393,11 +403,15 @@ class TestGetDigest:
 
         scheduler = Scheduler(storage_path=tmp_db_path)
 
-        with patch.object(
-            scheduler._storage,
-            "recent_items",
-            new_callable=AsyncMock,
-            return_value=[recent_item, old_item],
+        with (
+            patch.object(
+                scheduler._storage,
+                "recent_items",
+                new_callable=AsyncMock,
+                return_value=[recent_item, old_item],
+            ),
+            patch.object(scheduler._trend, "analyze_trends", new_callable=AsyncMock, return_value=TrendReport(period_hours=1, total_items=0)),
+            patch.object(scheduler._trend, "detect_emerging_topics", new_callable=AsyncMock, return_value=[]),
         ):
             digest = await scheduler.get_digest(hours=1)
 
@@ -468,3 +482,254 @@ class TestTopicsRouting:
             await scheduler.run_once()
 
         mock_by_topics.assert_called_once_with(["science"])
+
+
+# ---------------------------------------------------------------------------
+# Profile support
+# ---------------------------------------------------------------------------
+
+
+class TestProfileSupport:
+    """Tests for passing profile to Pipeline."""
+
+    def test_profile_passed_to_pipeline(self) -> None:
+        from messageinfra.models import UserProfile
+
+        profile = UserProfile(name="Test", role="dev")
+        scheduler = Scheduler(profile=profile)
+        assert scheduler._pipeline._profile is profile
+
+    def test_no_profile_by_default(self) -> None:
+        scheduler = Scheduler()
+        assert scheduler._pipeline._profile is None
+
+
+# ---------------------------------------------------------------------------
+# Digest includes trend data
+# ---------------------------------------------------------------------------
+
+
+class TestDigestTrends:
+    """Tests for trend data in digest output."""
+
+    @pytest.mark.asyncio
+    async def test_digest_includes_trends(self, tmp_db_path: str) -> None:
+        scheduler = Scheduler(storage_path=tmp_db_path)
+        with (
+            patch.object(scheduler._storage, "recent_items", new_callable=AsyncMock, return_value=[]),
+            patch.object(scheduler._trend, "analyze_trends", new_callable=AsyncMock, return_value=TrendReport(period_hours=24, total_items=0)),
+            patch.object(scheduler._trend, "detect_emerging_topics", new_callable=AsyncMock, return_value=[]),
+        ):
+            digest = await scheduler.get_digest(hours=24)
+        assert "trends" in digest
+        assert "top_topics" in digest["trends"]
+        assert "emerging" in digest["trends"]
+        assert "high_urgency_count" in digest["trends"]
+
+    @pytest.mark.asyncio
+    async def test_digest_trend_analysis_failure(self, tmp_db_path: str) -> None:
+        """get_digest() returns partial digest when analyze_trends() raises."""
+        scheduler = Scheduler(storage_path=tmp_db_path)
+        with (
+            patch.object(scheduler._storage, "recent_items", new_callable=AsyncMock, return_value=[]),
+            patch.object(
+                scheduler._trend,
+                "analyze_trends",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("trend engine broke"),
+            ),
+            patch.object(scheduler._trend, "detect_emerging_topics", new_callable=AsyncMock, return_value=[]),
+        ):
+            digest = await scheduler.get_digest(hours=24)
+
+        # Digest should still be returned with zeroed-out trend data
+        assert digest["total_items"] == 0
+        assert "trends" in digest
+        assert digest["trends"]["top_topics"] == []
+        assert digest["trends"]["high_urgency_count"] == 0
+
+    @pytest.mark.asyncio
+    async def test_digest_emerging_topics_failure(self, tmp_db_path: str) -> None:
+        """get_digest() returns digest when only detect_emerging_topics() raises."""
+        scheduler = Scheduler(storage_path=tmp_db_path)
+        with (
+            patch.object(scheduler._storage, "recent_items", new_callable=AsyncMock, return_value=[]),
+            patch.object(
+                scheduler._trend,
+                "analyze_trends",
+                new_callable=AsyncMock,
+                return_value=TrendReport(period_hours=24, total_items=0),
+            ),
+            patch.object(
+                scheduler._trend,
+                "detect_emerging_topics",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("emerging detection failed"),
+            ),
+        ):
+            digest = await scheduler.get_digest(hours=24)
+
+        # Trends should be present with top_topics from the successful report
+        # but emerging should be empty
+        assert "trends" in digest
+        assert digest["trends"]["emerging"] == []
+        assert digest["trends"]["high_urgency_count"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Error paths in run_once()
+# ---------------------------------------------------------------------------
+
+
+class TestRunOnceErrors:
+    """Error-path tests for run_once()."""
+
+    @pytest.mark.asyncio
+    async def test_run_once_pipeline_process_failure(self, tmp_db_path: str) -> None:
+        """If pipeline.process() raises, run_once() propagates the error.
+
+        The _loop() wrapper catches exceptions so the scheduler keeps running,
+        but a direct run_once() call lets the error propagate.  In either case,
+        run_count should NOT increment because the cycle did not complete.
+        """
+        source = _make_source(items=[make_item()])
+        scheduler = Scheduler(storage_path=tmp_db_path)
+
+        with (
+            patch.object(scheduler._registry, "by_topics", return_value=[source]),
+            patch.object(
+                scheduler._pipeline,
+                "process",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("LLM backend down"),
+            ),
+        ):
+            with pytest.raises(RuntimeError, match="LLM backend down"):
+                await scheduler.run_once()
+
+        # run_count should not have incremented because process() raised
+        # before the metadata-update step.
+        assert scheduler.run_count == 0
+        assert scheduler.last_run_at is None
+
+    @pytest.mark.asyncio
+    async def test_run_once_increments_count_on_empty(self, tmp_db_path: str) -> None:
+        """run_once() with all sources returning empty still increments run_count."""
+        source = _make_source(items=[])
+
+        scheduler = Scheduler(storage_path=tmp_db_path)
+        assert scheduler.run_count == 0
+        assert scheduler.last_run_at is None
+
+        with (
+            patch.object(scheduler._registry, "by_topics", return_value=[source]),
+        ):
+            result = await scheduler.run_once()
+
+        assert result.status == "completed"
+        assert result.stats.total == 0
+        assert scheduler.run_count == 1
+        assert scheduler.last_run_at is not None
+
+
+# ---------------------------------------------------------------------------
+# Malformed data edge cases
+# ---------------------------------------------------------------------------
+
+
+class TestDigestEdgeCases:
+    """Edge-case tests for get_digest() data handling."""
+
+    @pytest.mark.asyncio
+    async def test_digest_malformed_timestamps(self, tmp_db_path: str) -> None:
+        """Items with invalid/empty processed_at are excluded, not crashing."""
+        now = datetime.now(timezone.utc)
+        good_item = {
+            "id": "good",
+            "title": "Good",
+            "source": "rss",
+            "urgency": "low",
+            "topics": ["tech"],
+            "summary": "",
+            "processed_at": now.isoformat(),
+        }
+        empty_ts_item = {
+            "id": "empty-ts",
+            "title": "Empty TS",
+            "source": "rss",
+            "urgency": "low",
+            "topics": ["finance"],
+            "summary": "",
+            "processed_at": "",
+        }
+        missing_ts_item = {
+            "id": "no-ts",
+            "title": "Missing TS",
+            "source": "rss",
+            "urgency": "medium",
+            "topics": ["crypto"],
+            "summary": "",
+            # no "processed_at" key at all
+        }
+        garbage_ts_item = {
+            "id": "garbage-ts",
+            "title": "Garbage TS",
+            "source": "rss",
+            "urgency": "high",
+            "topics": ["sports"],
+            "summary": "",
+            "processed_at": "not-a-date",
+        }
+
+        scheduler = Scheduler(storage_path=tmp_db_path)
+
+        with (
+            patch.object(
+                scheduler._storage,
+                "recent_items",
+                new_callable=AsyncMock,
+                return_value=[good_item, empty_ts_item, missing_ts_item, garbage_ts_item],
+            ),
+            patch.object(scheduler._trend, "analyze_trends", new_callable=AsyncMock, return_value=TrendReport(period_hours=24, total_items=0)),
+            patch.object(scheduler._trend, "detect_emerging_topics", new_callable=AsyncMock, return_value=[]),
+        ):
+            digest = await scheduler.get_digest(hours=24)
+
+        # Should not crash. The good item should be included.
+        assert digest["total_items"] >= 1
+        # Empty string "" < any ISO cutoff string, so empty_ts and missing_ts are excluded.
+        # "not-a-date" starts with 'n' which is < '2' in ISO dates, also excluded.
+        assert digest["by_topic"].get("tech", 0) == 1
+
+
+# ---------------------------------------------------------------------------
+# Empty topics edge case
+# ---------------------------------------------------------------------------
+
+
+class TestEmptyTopics:
+    """Edge cases for scheduler constructed with empty topic list."""
+
+    @pytest.mark.asyncio
+    async def test_scheduler_empty_topics(self, tmp_db_path: str) -> None:
+        """Scheduler with topics=[] falls back to defaults due to `or` semantics.
+
+        The constructor uses ``topics or ["tech", "ai"]``, so an empty list
+        is treated as falsy and replaced with defaults.  run_once() still
+        works even if the registry returns no sources for those topics.
+        """
+        scheduler = Scheduler(topics=[], storage_path=tmp_db_path)
+        # Empty list is falsy — defaults kick in
+        assert scheduler._topics == ["tech", "ai"]
+
+        with (
+            patch.object(scheduler._registry, "by_topics", return_value=[]) as mock_by_topics,
+            patch.object(scheduler._pipeline, "process", new_callable=AsyncMock) as mock_process,
+        ):
+            result = await scheduler.run_once()
+
+        mock_by_topics.assert_called_once_with(["tech", "ai"])
+        mock_process.assert_not_awaited()
+        assert result.status == "completed"
+        assert result.stats.total == 0
+        assert scheduler.run_count == 1

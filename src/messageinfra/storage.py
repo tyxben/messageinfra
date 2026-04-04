@@ -25,6 +25,11 @@ CREATE TABLE IF NOT EXISTS items (
     sentiment TEXT DEFAULT 'neutral',
     summary_short TEXT DEFAULT '',
     cluster_id TEXT DEFAULT '',
+    relevance_score REAL DEFAULT 0.0,
+    priority INTEGER DEFAULT 3,
+    action TEXT DEFAULT 'skim',
+    opinion TEXT DEFAULT '',
+    connection TEXT DEFAULT '',
     processed_at TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -51,6 +56,15 @@ CREATE INDEX IF NOT EXISTS idx_feedback_useful ON feedback(useful);
 
 MAX_QUERY_LIMIT = 1000
 
+# Additive migrations for existing databases
+_MIGRATIONS = [
+    "ALTER TABLE items ADD COLUMN relevance_score REAL DEFAULT 0.0",
+    "ALTER TABLE items ADD COLUMN priority INTEGER DEFAULT 3",
+    "ALTER TABLE items ADD COLUMN action TEXT DEFAULT 'skim'",
+    "ALTER TABLE items ADD COLUMN opinion TEXT DEFAULT ''",
+    "ALTER TABLE items ADD COLUMN connection TEXT DEFAULT ''",
+]
+
 
 class Storage:
     """Async SQLite storage backend."""
@@ -62,6 +76,11 @@ class Storage:
     async def open(self) -> None:
         self._db = await aiosqlite.connect(self.db_path)
         await self._db.executescript(SCHEMA)
+        for sql in _MIGRATIONS:
+            try:
+                await self._db.execute(sql)
+            except Exception:
+                pass  # Column already exists
         await self._db.commit()
 
     async def close(self) -> None:
@@ -90,6 +109,7 @@ class Storage:
         sentiment = item.analysis.sentiment if item.analysis else "neutral"
         summary = item.analysis.summary_short if item.analysis else ""
         cluster_id = item.integration.cluster_id if item.integration else ""
+        p = item.personalization
 
         return (
             item.id,
@@ -105,19 +125,25 @@ class Storage:
             sentiment,
             summary,
             cluster_id,
+            p.relevance_score if p else 0.0,
+            p.priority if p else 3,
+            p.action if p else "skim",
+            p.opinion if p else "",
+            p.connection if p else "",
             item.processed_at.isoformat(),
         )
 
+    _INSERT_SQL = """INSERT OR REPLACE INTO items
+        (id, source, content_hash, title, original_json,
+         filter_passed, filter_score, topics_json, urgency, info_type,
+         sentiment, summary_short, cluster_id,
+         relevance_score, priority, action, opinion, connection,
+         processed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+
     async def save_item(self, item: ProcessedItem) -> None:
         """Save a processed item."""
-        await self.db.execute(
-            """INSERT OR REPLACE INTO items
-            (id, source, content_hash, title, original_json,
-             filter_passed, filter_score, topics_json, urgency, info_type,
-             sentiment, summary_short, cluster_id, processed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            self._item_row(item),
-        )
+        await self.db.execute(self._INSERT_SQL, self._item_row(item))
         await self.db.commit()
 
     async def save_batch(self, items: list[ProcessedItem]) -> int:
@@ -125,14 +151,7 @@ class Storage:
         if not items:
             return 0
         rows = [self._item_row(item) for item in items]
-        await self.db.executemany(
-            """INSERT OR REPLACE INTO items
-            (id, source, content_hash, title, original_json,
-             filter_passed, filter_score, topics_json, urgency, info_type,
-             sentiment, summary_short, cluster_id, processed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            rows,
-        )
+        await self.db.executemany(self._INSERT_SQL, rows)
         await self.db.commit()
         return len(rows)
 
@@ -165,19 +184,17 @@ class Storage:
     ) -> list[dict[str, Any]]:
         """Get recent processed items."""
         limit = min(max(limit, 1), MAX_QUERY_LIMIT)
+        _sql = """SELECT id, title, source, urgency, topics_json, summary_short,
+                       relevance_score, priority, action, processed_at
+                FROM items WHERE filter_passed = 1{extra}
+                ORDER BY processed_at DESC LIMIT ?"""
         if source:
             cursor = await self.db.execute(
-                """SELECT id, title, source, urgency, topics_json, summary_short, processed_at
-                FROM items WHERE filter_passed = 1 AND source = ?
-                ORDER BY processed_at DESC LIMIT ?""",
-                (source, limit),
+                _sql.format(extra=" AND source = ?"), (source, limit),
             )
         else:
             cursor = await self.db.execute(
-                """SELECT id, title, source, urgency, topics_json, summary_short, processed_at
-                FROM items WHERE filter_passed = 1
-                ORDER BY processed_at DESC LIMIT ?""",
-                (limit,),
+                _sql.format(extra=""), (limit,),
             )
         rows = await cursor.fetchall()
         return [
@@ -188,7 +205,10 @@ class Storage:
                 "urgency": r[3],
                 "topics": json.loads(r[4]),
                 "summary": r[5],
-                "processed_at": r[6],
+                "relevance_score": r[6],
+                "priority": r[7],
+                "action": r[8],
+                "processed_at": r[9],
             }
             for r in rows
         ]

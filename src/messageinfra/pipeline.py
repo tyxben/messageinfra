@@ -26,7 +26,6 @@ from typing import Any
 import arcana
 
 from .agents import (
-    ANALYZER_AGENT_PROMPT,
     CLASSIFIER_AGENT_PROMPT,
     CREDIBILITY_AGENT_PROMPT,
     FILTER_AGENT_PROMPT,
@@ -35,6 +34,7 @@ from .agents import (
     SUMMARIZER_AGENT_PROMPT,
 )
 from .config import Config
+from .prefilter import dedup_items, prefilter_items
 from .models import (
     Analysis,
     AnalyzeOutput,
@@ -199,7 +199,18 @@ class Pipeline:
                 status="completed", results=[], stats=ProcessStats(total=0),
             )
 
-        items = request.items[: self.config.max_batch_size]
+        items = list(request.items)
+
+        # Pre-filter: dedup + keyword relevance (free, before LLM truncation)
+        if not request.skip_prefilter:
+            before = len(items)
+            items = dedup_items(items)
+            if self.profile is not None:
+                items, _ = prefilter_items(items, self.profile, max_items=len(items))
+            if len(items) < before:
+                logger.info("Pre-filter: %d → %d items", before, len(items))
+
+        items = items[: self.config.max_batch_size]
 
         # Stage 1: Filter
         filter_results = await self._filter(items, request.filter_threshold)
@@ -508,7 +519,6 @@ class Pipeline:
         for chunk_idx, chunk in enumerate(chunks):
             # Re-index within chunk (0-based)
             items_text = self._enrich_processed_items_text(chunk)
-            is_first = chunk_idx == 0
             goal = (
                 f"Review the following {len(chunk)} processed information items and provide "
                 f"personalized recommendations.\n\n"
@@ -587,17 +597,6 @@ class Pipeline:
                 lines.append(f"Content: {clean[:300]}")
             parts.append("\n".join(lines))
         return "\n---\n".join(parts)
-
-    @staticmethod
-    def _format_items(items: list[InfoItem]) -> str:
-        parts = []
-        for i, item in enumerate(items):
-            parts.append(
-                f"[Item {i}]\nSource: {item.source}\nTitle: {item.title}\n"
-                f"Timestamp: {item.timestamp.isoformat()}\nContent: {item.content}\n"
-            )
-        return "\n---\n".join(parts)
-
 
 class AsyncTaskManager:
     """Manages async processing tasks with polling support."""

@@ -28,6 +28,7 @@ from .models import InfoItem, ProcessRequest, ProcessResponse, ProcessStats
 from .pipeline import Pipeline
 from .sources.registry import SourceRegistry
 from .storage import Storage
+from .trend import TrendAnalyzer
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,7 @@ class Scheduler:
         topics: list[str] | None = None,
         interval_minutes: int = 30,
         storage_path: str = "messageinfra.db",
+        profile=None,
     ) -> None:
         self._config = config or Config.from_env()
         self._topics = topics or ["tech", "ai"]
@@ -48,8 +50,9 @@ class Scheduler:
         self._storage_path = storage_path
 
         self._registry = SourceRegistry(source_keys=self._config.source_keys)
-        self._pipeline = Pipeline(self._config)
+        self._pipeline = Pipeline(self._config, profile=profile)
         self._storage = Storage(self._storage_path)
+        self._trend = TrendAnalyzer(self._storage, self._config)
 
         self._task: asyncio.Task[None] | None = None
         self._running = False
@@ -177,7 +180,6 @@ class Scheduler:
         items = await self._storage.recent_items(limit=1000)
 
         # Filter to the requested time window
-        cutoff = datetime.now(timezone.utc).isoformat()
         # We rely on ISO string comparison — safe because format is fixed
         from datetime import timedelta
 
@@ -201,6 +203,36 @@ class Scheduler:
             source = item.get("source", "unknown")
             by_source[source] = by_source.get(source, 0) + 1
 
+        # Trend analysis — failures are non-fatal; digest is still useful
+        # without trend data.
+        try:
+            trend_report = await self._trend.analyze_trends(hours=hours)
+        except Exception:
+            logger.exception("Trend analysis failed — returning digest without trends")
+            trend_report = None
+
+        try:
+            emerging = await self._trend.detect_emerging_topics(
+                hours=min(hours, 48),
+                baseline_hours=max(hours, 168),
+            )
+        except Exception:
+            logger.exception("Emerging topic detection failed")
+            emerging = None
+
+        if trend_report is not None:
+            trends = {
+                "top_topics": [t.model_dump() for t in trend_report.top_topics[:10]],
+                "emerging": [e.model_dump() for e in (emerging or [])[:5]],
+                "high_urgency_count": trend_report.high_urgency_count,
+            }
+        else:
+            trends = {
+                "top_topics": [],
+                "emerging": [e.model_dump() for e in (emerging or [])[:5]],
+                "high_urgency_count": 0,
+            }
+
         return {
             "hours": hours,
             "total_items": len(recent),
@@ -208,6 +240,7 @@ class Scheduler:
             "by_urgency": by_urgency,
             "by_source": by_source,
             "items": recent,
+            "trends": trends,
         }
 
     # ------------------------------------------------------------------

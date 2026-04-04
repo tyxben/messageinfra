@@ -370,6 +370,12 @@ def build_mock_runtime(
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _no_profile_autoload(monkeypatch):
+    """Prevent Pipeline from auto-loading profile.yaml from CWD during tests."""
+    monkeypatch.setattr("messageinfra.pipeline.load_profile", lambda path=None: None)
+
+
 @pytest.fixture()
 def sample_items():
     """Return a list of 3 diverse InfoItems."""

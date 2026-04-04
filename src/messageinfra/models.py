@@ -128,6 +128,7 @@ class ProcessRequest(BaseModel):
 
     items: list[InfoItem]
     filter_threshold: float = Field(ge=0.0, le=1.0, default=0.3)
+    skip_prefilter: bool = False
     skip_analysis: bool = False
     skip_integration: bool = False
     skip_personalization: bool = False

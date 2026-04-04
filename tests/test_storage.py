@@ -11,6 +11,7 @@ from messageinfra.models import (
     FilterResult,
     InfoItem,
     IntegrationResult,
+    PersonalizationResult,
     ProcessedItem,
     Sentiment,
     Urgency,
@@ -308,3 +309,141 @@ class TestFeedback:
                 await s.mark_feedback(f"item-{i}", useful=True)
             fb = await s.recent_feedback(limit=3)
             assert len(fb) == 3
+
+
+# ---------------------------------------------------------------------------
+# Personalization persistence
+# ---------------------------------------------------------------------------
+
+
+class TestPersonalizationStorage:
+    async def test_save_item_without_personalization(self, tmp_db_path):
+        """Item with personalization=None gets default values on read-back."""
+        async with Storage(tmp_db_path) as store:
+            item = make_processed_item()
+            assert item.personalization is None
+            await store.save_item(item)
+            rows = await store.recent_items()
+            assert len(rows) == 1
+            assert rows[0]["relevance_score"] == 0.0
+            assert rows[0]["priority"] == 3
+            assert rows[0]["action"] == "skim"
+
+    async def test_save_item_with_personalization(self, tmp_db_path):
+        """Explicit personalization fields round-trip through the DB."""
+        async with Storage(tmp_db_path) as store:
+            item = make_processed_item()
+            item.personalization = PersonalizationResult(
+                relevance_score=0.95,
+                priority=1,
+                action="must_read",
+                opinion="Very relevant",
+                connection="Related to project X",
+            )
+            await store.save_item(item)
+            rows = await store.recent_items()
+            assert len(rows) == 1
+            assert rows[0]["relevance_score"] == pytest.approx(0.95)
+            assert rows[0]["priority"] == 1
+            assert rows[0]["action"] == "must_read"
+
+    async def test_save_batch_mixed_personalization(self, tmp_db_path):
+        """Batch with mixed personalization states stores correct values."""
+        async with Storage(tmp_db_path) as store:
+            item_with = make_processed_item(content="with personalization")
+            item_with.personalization = PersonalizationResult(
+                relevance_score=0.9,
+                priority=1,
+                action="must_read",
+                opinion="Important",
+                connection="Direct link",
+            )
+
+            item_without = make_processed_item(content="without personalization")
+            # personalization stays None
+
+            item_other = make_processed_item(content="other personalization")
+            item_other.personalization = PersonalizationResult(
+                relevance_score=0.3,
+                priority=4,
+                action="skip",
+                opinion="Low interest",
+                connection="",
+            )
+
+            count = await store.save_batch([item_with, item_without, item_other])
+            assert count == 3
+
+            rows = await store.recent_items(limit=10)
+            assert len(rows) == 3
+
+            # Build a lookup by id for stable assertions
+            by_id = {r["id"]: r for r in rows}
+
+            r_with = by_id[item_with.id]
+            assert r_with["relevance_score"] == pytest.approx(0.9)
+            assert r_with["priority"] == 1
+            assert r_with["action"] == "must_read"
+
+            r_without = by_id[item_without.id]
+            assert r_without["relevance_score"] == 0.0
+            assert r_without["priority"] == 3
+            assert r_without["action"] == "skim"
+
+            r_other = by_id[item_other.id]
+            assert r_other["relevance_score"] == pytest.approx(0.3)
+            assert r_other["priority"] == 4
+            assert r_other["action"] == "skip"
+
+    async def test_migration_idempotent(self, tmp_db_path):
+        """Opening Storage twice (migrations re-run) does not crash."""
+        async with Storage(tmp_db_path) as store:
+            await store.save_item(make_processed_item())
+
+        # Reopen — migrations run again, should be idempotent
+        async with Storage(tmp_db_path) as store:
+            items = await store.recent_items()
+            assert len(items) == 1
+
+    async def test_recent_items_returns_personalization_fields(self, tmp_db_path):
+        """recent_items() dicts contain the personalization keys."""
+        async with Storage(tmp_db_path) as store:
+            item = make_processed_item()
+            item.personalization = PersonalizationResult(
+                relevance_score=0.75,
+                priority=2,
+                action="save",
+                opinion="Good stuff",
+                connection="Linked to AI research",
+            )
+            await store.save_item(item)
+            rows = await store.recent_items()
+            assert len(rows) == 1
+            row = rows[0]
+            assert "relevance_score" in row
+            assert "priority" in row
+            assert "action" in row
+
+    async def test_save_batch_empty_list(self, tmp_db_path):
+        """save_batch([]) returns 0 and does not crash."""
+        async with Storage(tmp_db_path) as store:
+            count = await store.save_batch([])
+            assert count == 0
+            counts = await store.count_items()
+            assert counts["total"] == 0
+
+    async def test_recent_items_limit_clamping(self, tmp_db_path):
+        """Limit is clamped to [1, 1000]."""
+        async with Storage(tmp_db_path) as store:
+            for i in range(5):
+                await store.save_item(
+                    make_processed_item(passed=True, content=f"item {i}")
+                )
+
+            # limit=0 should be clamped to 1
+            rows = await store.recent_items(limit=0)
+            assert len(rows) == 1
+
+            # limit=99999 should be clamped to 1000 (but we only have 5)
+            rows = await store.recent_items(limit=99999)
+            assert len(rows) == 5
