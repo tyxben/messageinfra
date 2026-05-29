@@ -178,6 +178,11 @@ class Pipeline:
             self._profile = load_profile(self.config.profile_path or None)
         return self._profile
 
+    @profile.setter
+    def profile(self, value: UserProfile | None) -> None:
+        """Allow hot-reloading the profile (e.g. via the management API)."""
+        self._profile = value
+
     @property
     def runtime(self) -> arcana.Runtime:
         if self._runtime is None:
@@ -200,17 +205,42 @@ class Pipeline:
             )
 
         items = list(request.items)
+        original_count = len(items)
 
         # Pre-filter: dedup + keyword relevance (free, before LLM truncation)
+        deduped_count = 0
+        prefiltered_count = 0
+        truncated_count = 0
         if not request.skip_prefilter:
-            before = len(items)
+            before_dedup = len(items)
             items = dedup_items(items)
+            deduped_count = before_dedup - len(items)
             if self.profile is not None:
+                before_prefilter = len(items)
                 items, _ = prefilter_items(items, self.profile, max_items=len(items))
-            if len(items) < before:
-                logger.info("Pre-filter: %d → %d items", before, len(items))
+                prefiltered_count = before_prefilter - len(items)
+            if deduped_count or prefiltered_count:
+                logger.info("Pre-filter: %d → %d items (dedup=%d, prefilter=%d)",
+                            original_count, len(items), deduped_count, prefiltered_count)
 
+        before_truncate = len(items)
         items = items[: self.config.max_batch_size]
+        truncated_count = before_truncate - len(items)
+
+        if not items:
+            elapsed_ms = int((time.monotonic() - start) * 1000)
+            return ProcessResponse(
+                status="completed",
+                results=[],
+                stats=ProcessStats(
+                    total=0,
+                    total_input=original_count,
+                    deduped=deduped_count,
+                    prefiltered=prefiltered_count,
+                    truncated=truncated_count,
+                    processing_time_ms=elapsed_ms,
+                ),
+            )
 
         # Stage 1: Filter
         filter_results = await self._filter(items, request.filter_threshold)
@@ -239,11 +269,16 @@ class Pipeline:
                 parallel_tasks["integrate"] = self._integrate(passed_only)
 
             task_names = list(parallel_tasks.keys())
-            results = await asyncio.gather(
-                *parallel_tasks.values(), return_exceptions=True
-            )
+            try:
+                results = await asyncio.wait_for(
+                    asyncio.gather(*parallel_tasks.values(), return_exceptions=True),
+                    timeout=self.config.timeout_seconds,
+                )
+            except asyncio.TimeoutError:
+                logger.warning("Pipeline parallel stage timed out after %ds", self.config.timeout_seconds)
+                results = [None] * len(parallel_tasks)
             result_map = {
-                name: (r if not isinstance(r, Exception) else None)
+                name: (r if r is not None and not isinstance(r, Exception) else None)
                 for name, r in zip(task_names, results)
             }
 
@@ -283,6 +318,10 @@ class Pipeline:
             briefing=briefing,
             stats=ProcessStats(
                 total=len(items),
+                total_input=original_count,
+                deduped=deduped_count,
+                prefiltered=prefiltered_count,
+                truncated=truncated_count,
                 filtered_in=passed_count,
                 filtered_out=len(items) - passed_count,
                 processing_time_ms=elapsed_ms,
@@ -356,7 +395,7 @@ class Pipeline:
                 "on_parse_error": _fix_parse_error,
             })
 
-        batch_result = await self.runtime.run_batch(tasks, concurrency=len(tasks))
+        batch_result = await self.runtime.run_batch(tasks, concurrency=self.config.max_llm_concurrency)
 
         # Merge results from all chunks
         all_results: list[FilterResult] = []
@@ -394,7 +433,7 @@ class Pipeline:
                 "on_parse_error": _fix_parse_error,
             })
 
-        batch_result = await self.runtime.run_batch(tasks, concurrency=len(tasks))
+        batch_result = await self.runtime.run_batch(tasks, concurrency=self.config.max_llm_concurrency)
 
         all_results: list[Classification] = []
         for chunk, run_result in zip(chunks, batch_result.results):
@@ -441,8 +480,8 @@ class Pipeline:
                 "on_parse_error": _fix_parse_error,
             })
 
-        # All summarize + credibility tasks run concurrently
-        batch_result = await self.runtime.run_batch(tasks, concurrency=len(tasks))
+        # All summarize + credibility tasks run concurrently (with rate limit)
+        batch_result = await self.runtime.run_batch(tasks, concurrency=self.config.max_llm_concurrency)
 
         # Merge: pair up summarize + credibility results per chunk
         all_analyses: list[Analysis] = []
@@ -533,10 +572,10 @@ class Pipeline:
             })
 
         try:
-            batch_result = await self.runtime.run_batch(tasks, concurrency=len(tasks))
+            batch_result = await self.runtime.run_batch(tasks, concurrency=self.config.max_llm_concurrency)
 
             all_personalizations: list[PersonalizationResult] = []
-            briefing = None
+            collected_briefings: list[BriefingOverview] = []
 
             for chunk_idx, (chunk, run_result) in enumerate(zip(chunks, batch_result.results)):
                 if run_result.success and run_result.parsed is not None:
@@ -553,19 +592,64 @@ class Pipeline:
                             ))
                         else:
                             all_personalizations.append(PersonalizationResult())
-                    # Use briefing from the first successful chunk
-                    if briefing is None and run_result.parsed.briefing:
+                    # Collect non-empty briefings from all chunks
+                    if run_result.parsed.briefing:
                         b = run_result.parsed.briefing
-                        if b.executive_summary or b.key_trends or b.action_items:
-                            briefing = b
+                        if b.executive_summary or b.must_read or b.topic_insights or b.key_trends or b.action_items:
+                            collected_briefings.append(b)
                 else:
                     logger.warning("Personalizer batch %d failed", chunk_idx)
                     all_personalizations.extend(PersonalizationResult() for _ in chunk)
+
+            # Merge collected briefings
+            briefing = await self._merge_briefings(collected_briefings)
 
             return all_personalizations, briefing
         except Exception:
             logger.exception("Personalizer agent failed, using defaults")
             return [PersonalizationResult() for _ in items], None
+
+    _BRIEFING_MERGE_PROMPT = (
+        "你是一位信息分析专家。你会收到多个分批生成的简报摘要（BriefingOverview），"
+        "请将它们合并为一份统一的简报。要求：\n"
+        "- executive_summary：综合所有批次的核心要点，写成一段连贯的总结\n"
+        "- must_read：合并所有必读条目，去重（相同标题的保留描述更完整的）\n"
+        "- topic_insights：合并所有主题洞察，相同主题的合并为一条\n"
+        "- key_trends：合并所有关键趋势，去除重复或高度相似的\n"
+        "- action_items：合并所有行动建议，去除重复的\n"
+        "- skip_summary：合并跳过说明\n"
+        "输出语言与输入保持一致。"
+    )
+
+    async def _merge_briefings(
+        self, briefings: list[BriefingOverview]
+    ) -> BriefingOverview | None:
+        """Merge multiple chunk briefings into a single unified briefing."""
+        if not briefings:
+            return None
+        if len(briefings) == 1:
+            return briefings[0]
+
+        # Multiple briefings — do a reduce call
+        parts = []
+        for idx, b in enumerate(briefings):
+            parts.append(f"## 批次 {idx + 1}\n{b.model_dump_json(indent=2)}")
+        goal = "请合并以下分批简报为一份统一简报：\n\n" + "\n\n".join(parts)
+
+        try:
+            merge_result = await self.runtime.run(
+                goal,
+                system=self._BRIEFING_MERGE_PROMPT,
+                response_format=BriefingOverview,
+                on_parse_error=_fix_parse_error,
+            )
+            if merge_result.success and merge_result.parsed is not None:
+                return merge_result.parsed
+        except Exception:
+            logger.exception("Briefing merge failed, falling back to first briefing")
+
+        # Fallback: return the first collected briefing
+        return briefings[0]
 
     def _enrich_processed_items_text(self, items: list[ProcessedItem]) -> str:
         """Format ProcessedItems with their full pipeline context for the personalizer."""

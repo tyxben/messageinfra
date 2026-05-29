@@ -81,6 +81,7 @@ class TestRunOnce:
             patch.object(scheduler._registry, "by_topics", return_value=[source]),
             patch.object(scheduler._pipeline, "process", new_callable=AsyncMock, return_value=response),
             patch.object(scheduler._storage, "save_batch", new_callable=AsyncMock, return_value=2),
+            patch.object(scheduler._storage, "existing_hashes", new_callable=AsyncMock, return_value=set()),
         ):
             result = await scheduler.run_once()
 
@@ -102,6 +103,7 @@ class TestRunOnce:
             patch.object(scheduler._registry, "by_topics", return_value=[good_source, bad_source]),
             patch.object(scheduler._pipeline, "process", new_callable=AsyncMock, return_value=response),
             patch.object(scheduler._storage, "save_batch", new_callable=AsyncMock, return_value=1),
+            patch.object(scheduler._storage, "existing_hashes", new_callable=AsyncMock, return_value=set()),
         ):
             result = await scheduler.run_once()
 
@@ -159,7 +161,8 @@ class TestRunOnce:
         with (
             patch.object(scheduler._registry, "by_topics", return_value=[source]),
             patch.object(scheduler._pipeline, "process", new_callable=AsyncMock, return_value=response),
-            patch.object(scheduler._storage, "save_batch", new_callable=AsyncMock, side_effect=RuntimeError("disk full")),
+            patch.object(scheduler._storage, "save_batch", new_callable=AsyncMock, side_effect=OSError("disk full")),
+            patch.object(scheduler._storage, "existing_hashes", new_callable=AsyncMock, return_value=set()),
         ):
             result = await scheduler.run_once()
 
@@ -178,16 +181,177 @@ class TestRunOnce:
             patch.object(scheduler._registry, "by_topics", return_value=[source]),
             patch.object(scheduler._pipeline, "process", new_callable=AsyncMock, return_value=response),
             patch.object(scheduler._storage, "save_batch", new_callable=AsyncMock) as mock_save,
+            patch.object(scheduler._storage, "existing_hashes", new_callable=AsyncMock, return_value=set()),
         ):
             await scheduler.run_once()
 
         # No passed items => save_batch should not be called
         mock_save.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    async def test_run_once_purges_old_items(self, tmp_db_path: str) -> None:
+        """purge_old_items is called after save_batch."""
+        source = _make_source(items=[make_item()])
+        response = _make_response(n_items=1)
+
+        scheduler = Scheduler(storage_path=tmp_db_path)
+
+        with (
+            patch.object(scheduler._registry, "by_topics", return_value=[source]),
+            patch.object(scheduler._pipeline, "process", new_callable=AsyncMock, return_value=response),
+            patch.object(scheduler._storage, "save_batch", new_callable=AsyncMock, return_value=1),
+            patch.object(scheduler._storage, "existing_hashes", new_callable=AsyncMock, return_value=set()),
+            patch.object(scheduler._storage, "purge_old_items", new_callable=AsyncMock, return_value=0) as mock_purge,
+        ):
+            await scheduler.run_once()
+
+        mock_purge.assert_awaited_once_with(scheduler._config.storage.max_items)
+
+    @pytest.mark.asyncio
+    async def test_run_once_purge_failure_does_not_crash(self, tmp_db_path: str) -> None:
+        """If purge_old_items raises, run_once still completes."""
+        source = _make_source(items=[make_item()])
+        response = _make_response(n_items=1)
+
+        scheduler = Scheduler(storage_path=tmp_db_path)
+
+        with (
+            patch.object(scheduler._registry, "by_topics", return_value=[source]),
+            patch.object(scheduler._pipeline, "process", new_callable=AsyncMock, return_value=response),
+            patch.object(scheduler._storage, "save_batch", new_callable=AsyncMock, return_value=1),
+            patch.object(scheduler._storage, "existing_hashes", new_callable=AsyncMock, return_value=set()),
+            patch.object(scheduler._storage, "purge_old_items", new_callable=AsyncMock, side_effect=OSError("disk error")),
+        ):
+            result = await scheduler.run_once()
+
+        assert result.status == "completed"
+        assert scheduler.run_count == 1
+
+    @pytest.mark.asyncio
+    async def test_cross_run_dedup_skips_known_items(self, tmp_db_path: str) -> None:
+        """Items whose content_hash already exists in storage are skipped."""
+        known_item = make_item(source="rss", content="already stored content")
+        new_item = make_item(source="rss", content="brand new content")
+        source = _make_source(items=[known_item, new_item])
+        response = _make_response(n_items=1)
+
+        scheduler = Scheduler(storage_path=tmp_db_path)
+
+        with (
+            patch.object(scheduler._registry, "by_topics", return_value=[source]),
+            patch.object(
+                scheduler._storage,
+                "existing_hashes",
+                new_callable=AsyncMock,
+                return_value={known_item.content_hash},
+            ),
+            patch.object(scheduler._pipeline, "process", new_callable=AsyncMock, return_value=response) as mock_process,
+            patch.object(scheduler._storage, "save_batch", new_callable=AsyncMock, return_value=1),
+        ):
+            await scheduler.run_once()
+
+        # Pipeline should only receive the new item
+        call_args = mock_process.call_args[0][0]
+        assert len(call_args.items) == 1
+        assert call_args.items[0].content == "brand new content"
+
+    @pytest.mark.asyncio
+    async def test_cross_run_dedup_all_known(self, tmp_db_path: str) -> None:
+        """If all fetched items are already stored, pipeline is not called."""
+        item = make_item(source="rss", content="known")
+        source = _make_source(items=[item])
+
+        scheduler = Scheduler(storage_path=tmp_db_path)
+
+        with (
+            patch.object(scheduler._registry, "by_topics", return_value=[source]),
+            patch.object(
+                scheduler._storage,
+                "existing_hashes",
+                new_callable=AsyncMock,
+                return_value={item.content_hash},
+            ),
+            patch.object(scheduler._pipeline, "process", new_callable=AsyncMock) as mock_process,
+        ):
+            result = await scheduler.run_once()
+
+        assert result.stats.total == 0
+        mock_process.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_cross_run_dedup_failure_proceeds(self, tmp_db_path: str) -> None:
+        """If existing_hashes raises, processing continues without dedup."""
+        item = make_item(source="rss", content="some content")
+        source = _make_source(items=[item])
+        response = _make_response(n_items=1)
+
+        scheduler = Scheduler(storage_path=tmp_db_path)
+
+        with (
+            patch.object(scheduler._registry, "by_topics", return_value=[source]),
+            patch.object(
+                scheduler._storage,
+                "existing_hashes",
+                new_callable=AsyncMock,
+                side_effect=OSError("db locked"),
+            ),
+            patch.object(scheduler._pipeline, "process", new_callable=AsyncMock, return_value=response) as mock_process,
+            patch.object(scheduler._storage, "save_batch", new_callable=AsyncMock, return_value=1),
+        ):
+            result = await scheduler.run_once()
+
+        # Should still process — dedup failure is non-fatal
+        assert result.status == "completed"
+        mock_process.assert_awaited_once()
+
 
 # ---------------------------------------------------------------------------
 # Start / Stop lifecycle
 # ---------------------------------------------------------------------------
+
+
+class TestBriefingSave:
+    """Tests for saving briefing to storage during run_once."""
+
+    @pytest.mark.asyncio
+    async def test_run_once_saves_briefing(self, tmp_db_path: str) -> None:
+        """memory_set is called with 'latest_briefing' when response has briefing."""
+        from messageinfra.models import BriefingOverview
+
+        source = _make_source(items=[make_item()])
+        briefing = BriefingOverview(
+            executive_summary="AI is evolving fast.",
+            key_trends=["LLM agents", "Multimodal models"],
+            action_items=["Review latest papers"],
+        )
+        response = _make_response(n_items=1)
+        response.briefing = briefing
+
+        scheduler = Scheduler(storage_path=tmp_db_path)
+
+        with (
+            patch.object(scheduler._registry, "by_topics", return_value=[source]),
+            patch.object(scheduler._pipeline, "process", new_callable=AsyncMock, return_value=response),
+            patch.object(scheduler._storage, "save_batch", new_callable=AsyncMock, return_value=1),
+            patch.object(scheduler._storage, "existing_hashes", new_callable=AsyncMock, return_value=set()),
+            patch.object(scheduler._storage, "purge_old_items", new_callable=AsyncMock, return_value=0),
+            patch.object(scheduler._storage, "memory_set", new_callable=AsyncMock) as mock_memory_set,
+            # Skip cache precompute so we can isolate the briefing memory_set call
+            patch.object(scheduler, "_precompute_caches", new_callable=AsyncMock),
+        ):
+            result = await scheduler.run_once()
+
+        assert result.status == "completed"
+        mock_memory_set.assert_awaited_once()
+        call_args = mock_memory_set.call_args
+        assert call_args[0][0] == "latest_briefing"
+        import json
+        saved_data = json.loads(call_args[0][1])
+        assert saved_data["executive_summary"] == "AI is evolving fast."
+        assert saved_data["key_trends"] == ["LLM agents", "Multimodal models"]
+        assert saved_data["action_items"] == ["Review latest papers"]
+        assert "generated_at" in saved_data
+        assert saved_data["items_count"] == 1
 
 
 class TestLifecycle:
@@ -330,7 +494,7 @@ class TestGetDigest:
         with (
             patch.object(
                 scheduler._storage,
-                "recent_items",
+                "items_in_window",
                 new_callable=AsyncMock,
                 return_value=recent_items,
             ),
@@ -361,7 +525,7 @@ class TestGetDigest:
         with (
             patch.object(
                 scheduler._storage,
-                "recent_items",
+                "items_in_window",
                 new_callable=AsyncMock,
                 return_value=[],
             ),
@@ -378,9 +542,7 @@ class TestGetDigest:
 
     @pytest.mark.asyncio
     async def test_digest_filters_by_hours(self, tmp_db_path: str) -> None:
-        """get_digest(hours=1) excludes items older than 1 hour."""
-        from datetime import timedelta
-
+        """get_digest(hours=1) delegates time filtering to items_in_window()."""
         now = datetime.now(timezone.utc)
         recent_item = {
             "id": "new",
@@ -391,30 +553,23 @@ class TestGetDigest:
             "summary": "",
             "processed_at": now.isoformat(),
         }
-        old_item = {
-            "id": "old",
-            "title": "Old",
-            "source": "rss",
-            "urgency": "high",
-            "topics": ["finance"],
-            "summary": "",
-            "processed_at": (now - timedelta(hours=48)).isoformat(),
-        }
 
         scheduler = Scheduler(storage_path=tmp_db_path)
 
         with (
             patch.object(
                 scheduler._storage,
-                "recent_items",
+                "items_in_window",
                 new_callable=AsyncMock,
-                return_value=[recent_item, old_item],
-            ),
+                return_value=[recent_item],
+            ) as mock_window,
             patch.object(scheduler._trend, "analyze_trends", new_callable=AsyncMock, return_value=TrendReport(period_hours=1, total_items=0)),
             patch.object(scheduler._trend, "detect_emerging_topics", new_callable=AsyncMock, return_value=[]),
         ):
             digest = await scheduler.get_digest(hours=1)
 
+        # Verify items_in_window was called with the correct hours
+        mock_window.assert_awaited_once_with(1)
         assert digest["total_items"] == 1
         assert digest["by_topic"] == {"tech": 1}
 
@@ -441,7 +596,7 @@ class TestConstruction:
 
     def test_default_interval(self) -> None:
         scheduler = Scheduler()
-        assert scheduler._interval_minutes == 30
+        assert scheduler._interval_minutes == 720
 
     def test_default_config(self) -> None:
         """Without an explicit config, Config.from_env() is used."""
@@ -516,7 +671,7 @@ class TestDigestTrends:
     async def test_digest_includes_trends(self, tmp_db_path: str) -> None:
         scheduler = Scheduler(storage_path=tmp_db_path)
         with (
-            patch.object(scheduler._storage, "recent_items", new_callable=AsyncMock, return_value=[]),
+            patch.object(scheduler._storage, "items_in_window", new_callable=AsyncMock, return_value=[]),
             patch.object(scheduler._trend, "analyze_trends", new_callable=AsyncMock, return_value=TrendReport(period_hours=24, total_items=0)),
             patch.object(scheduler._trend, "detect_emerging_topics", new_callable=AsyncMock, return_value=[]),
         ):
@@ -531,7 +686,7 @@ class TestDigestTrends:
         """get_digest() returns partial digest when analyze_trends() raises."""
         scheduler = Scheduler(storage_path=tmp_db_path)
         with (
-            patch.object(scheduler._storage, "recent_items", new_callable=AsyncMock, return_value=[]),
+            patch.object(scheduler._storage, "items_in_window", new_callable=AsyncMock, return_value=[]),
             patch.object(
                 scheduler._trend,
                 "analyze_trends",
@@ -553,7 +708,7 @@ class TestDigestTrends:
         """get_digest() returns digest when only detect_emerging_topics() raises."""
         scheduler = Scheduler(storage_path=tmp_db_path)
         with (
-            patch.object(scheduler._storage, "recent_items", new_callable=AsyncMock, return_value=[]),
+            patch.object(scheduler._storage, "items_in_window", new_callable=AsyncMock, return_value=[]),
             patch.object(
                 scheduler._trend,
                 "analyze_trends",
@@ -597,6 +752,7 @@ class TestRunOnceErrors:
 
         with (
             patch.object(scheduler._registry, "by_topics", return_value=[source]),
+            patch.object(scheduler._storage, "existing_hashes", new_callable=AsyncMock, return_value=set()),
             patch.object(
                 scheduler._pipeline,
                 "process",
@@ -641,8 +797,8 @@ class TestDigestEdgeCases:
     """Edge-case tests for get_digest() data handling."""
 
     @pytest.mark.asyncio
-    async def test_digest_malformed_timestamps(self, tmp_db_path: str) -> None:
-        """Items with invalid/empty processed_at are excluded, not crashing."""
+    async def test_digest_malformed_items(self, tmp_db_path: str) -> None:
+        """Items with missing fields are aggregated without crashing."""
         now = datetime.now(timezone.utc)
         good_item = {
             "id": "good",
@@ -653,32 +809,12 @@ class TestDigestEdgeCases:
             "summary": "",
             "processed_at": now.isoformat(),
         }
-        empty_ts_item = {
-            "id": "empty-ts",
-            "title": "Empty TS",
-            "source": "rss",
-            "urgency": "low",
-            "topics": ["finance"],
+        missing_fields_item = {
+            "id": "sparse",
+            "title": "Sparse",
+            # no source, urgency, or topics keys
             "summary": "",
-            "processed_at": "",
-        }
-        missing_ts_item = {
-            "id": "no-ts",
-            "title": "Missing TS",
-            "source": "rss",
-            "urgency": "medium",
-            "topics": ["crypto"],
-            "summary": "",
-            # no "processed_at" key at all
-        }
-        garbage_ts_item = {
-            "id": "garbage-ts",
-            "title": "Garbage TS",
-            "source": "rss",
-            "urgency": "high",
-            "topics": ["sports"],
-            "summary": "",
-            "processed_at": "not-a-date",
+            "processed_at": now.isoformat(),
         }
 
         scheduler = Scheduler(storage_path=tmp_db_path)
@@ -686,25 +822,457 @@ class TestDigestEdgeCases:
         with (
             patch.object(
                 scheduler._storage,
-                "recent_items",
+                "items_in_window",
                 new_callable=AsyncMock,
-                return_value=[good_item, empty_ts_item, missing_ts_item, garbage_ts_item],
+                return_value=[good_item, missing_fields_item],
             ),
             patch.object(scheduler._trend, "analyze_trends", new_callable=AsyncMock, return_value=TrendReport(period_hours=24, total_items=0)),
             patch.object(scheduler._trend, "detect_emerging_topics", new_callable=AsyncMock, return_value=[]),
         ):
             digest = await scheduler.get_digest(hours=24)
 
-        # Should not crash. The good item should be included.
-        assert digest["total_items"] >= 1
-        # Empty string "" < any ISO cutoff string, so empty_ts and missing_ts are excluded.
-        # "not-a-date" starts with 'n' which is < '2' in ISO dates, also excluded.
+        # Should not crash. Both items are counted since SQL did the filtering.
+        assert digest["total_items"] == 2
         assert digest["by_topic"].get("tech", 0) == 1
+        # Missing source defaults to "unknown"
+        assert digest["by_source"].get("unknown", 0) == 1
 
 
 # ---------------------------------------------------------------------------
 # Empty topics edge case
 # ---------------------------------------------------------------------------
+
+
+def _make_fake_datetime(fixed_now: datetime) -> type:
+    """Return a datetime subclass where ``now()`` returns *fixed_now* for
+    naive calls and falls through to the real ``datetime.now(tz)`` for
+    timezone-aware calls (used by ``datetime.now(timezone.utc)``)."""
+    _real_datetime = datetime
+
+    class _FakeDT(_real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is not None:
+                return _real_datetime.now(tz)
+            return fixed_now
+
+    return _FakeDT
+
+
+class TestDailySummary:
+    """Tests for the daily summary feature."""
+
+    @pytest.mark.asyncio
+    async def test_generates_at_target_hour(self, tmp_db_path: str) -> None:
+        """Daily summary generates when current hour >= target and not yet done today."""
+        import json
+
+        scheduler = Scheduler(storage_path=tmp_db_path)
+
+        items = [
+            {
+                "id": "a",
+                "title": "Item A",
+                "source": "rss",
+                "urgency": "high",
+                "topics": ["ai"],
+                "summary": "",
+                "processed_at": datetime.now(timezone.utc).isoformat(),
+            },
+        ]
+
+        briefing_json = json.dumps({
+            "executive_summary": "Big news today.",
+            "must_read": [{"title": "X"}],
+            "topic_insights": [{"topic": "ai", "summary": "s"}],
+            "key_trends": ["trend1"],
+            "action_items": ["do x"],
+            "skip_summary": "skipped y",
+        })
+
+        memory: dict[str, str] = {"latest_briefing": briefing_json}
+
+        async def fake_get(key):
+            return memory.get(key)
+
+        async def fake_set(key, value):
+            memory[key] = value
+
+        fixed_now = datetime(2026, 5, 28, 9, 30, 0)
+        _FakeDT = _make_fake_datetime(fixed_now)
+
+        with (
+            patch.object(scheduler._storage, "memory_get", new=fake_get),
+            patch.object(scheduler._storage, "memory_set", new=fake_set),
+            patch.object(
+                scheduler._storage,
+                "items_in_window",
+                new_callable=AsyncMock,
+                return_value=items,
+            ),
+            patch("messageinfra.scheduler.datetime", _FakeDT),
+        ):
+            await scheduler._check_and_run_daily_summary()
+
+        assert memory.get("last_daily_summary_date") == "2026-05-28"
+        digest_raw = memory.get("daily_digest_2026-05-28")
+        assert digest_raw is not None
+        digest = json.loads(digest_raw)
+        assert digest["date"] == "2026-05-28"
+        assert digest["items_count"] == 1
+        assert digest["executive_summary"] == "Big news today."
+        assert digest["key_trends"] == ["trend1"]
+        assert digest["action_items"] == ["do x"]
+        assert digest["is_daily"] is True
+        assert digest["stats"]["by_topic"] == {"ai": 1}
+        assert digest["stats"]["by_urgency"] == {"high": 1}
+        assert digest["stats"]["by_source"] == {"rss": 1}
+
+    @pytest.mark.asyncio
+    async def test_does_not_regenerate_same_day(self, tmp_db_path: str) -> None:
+        """If last_daily_summary_date is today, do nothing."""
+        scheduler = Scheduler(storage_path=tmp_db_path)
+
+        today = datetime.now().strftime("%Y-%m-%d")
+        memory: dict[str, str] = {"last_daily_summary_date": today}
+
+        async def fake_get(key):
+            return memory.get(key)
+
+        fixed_now = datetime(2026, 5, 28, 14, 0, 0)
+        today_local = fixed_now.strftime("%Y-%m-%d")
+        memory["last_daily_summary_date"] = today_local
+        _FakeDT = _make_fake_datetime(fixed_now)
+
+        with (
+            patch.object(scheduler._storage, "memory_get", new=fake_get),
+            patch.object(scheduler._storage, "memory_set", new_callable=AsyncMock) as mock_set,
+            patch.object(scheduler._storage, "items_in_window", new_callable=AsyncMock) as mock_items,
+            patch("messageinfra.scheduler.datetime", _FakeDT),
+        ):
+            await scheduler._check_and_run_daily_summary()
+
+        # Storage queries that signal "generate now" must NOT be called
+        mock_items.assert_not_awaited()
+        mock_set.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_does_not_run_before_target_hour(self, tmp_db_path: str) -> None:
+        """Before configured hour (default 9), daily summary should not generate."""
+        scheduler = Scheduler(storage_path=tmp_db_path)
+        memory: dict[str, str] = {}
+
+        async def fake_get(key):
+            return memory.get(key)
+
+        fixed_now = datetime(2026, 5, 28, 7, 0, 0)  # 7am
+        _FakeDT = _make_fake_datetime(fixed_now)
+
+        with (
+            patch.object(scheduler._storage, "memory_get", new=fake_get),
+            patch.object(scheduler._storage, "memory_set", new_callable=AsyncMock) as mock_set,
+            patch.object(scheduler._storage, "items_in_window", new_callable=AsyncMock) as mock_items,
+            patch("messageinfra.scheduler.datetime", _FakeDT),
+        ):
+            await scheduler._check_and_run_daily_summary()
+
+        mock_items.assert_not_awaited()
+        mock_set.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_custom_summary_hour(self, tmp_db_path: str) -> None:
+        """daily_summary_hour from config controls when the summary runs."""
+        cfg = Config(daily_summary_hour=14)
+        scheduler = Scheduler(config=cfg, storage_path=tmp_db_path)
+
+        memory: dict[str, str] = {}
+
+        async def fake_get(key):
+            return memory.get(key)
+
+        async def fake_set(key, value):
+            memory[key] = value
+
+        # At 13:00 — should NOT run
+        fixed_early = datetime(2026, 5, 28, 13, 0, 0)
+        _FakeDTEarly = _make_fake_datetime(fixed_early)
+
+        with (
+            patch.object(scheduler._storage, "memory_get", new=fake_get),
+            patch.object(scheduler._storage, "memory_set", new=fake_set),
+            patch.object(scheduler._storage, "items_in_window", new_callable=AsyncMock, return_value=[]),
+            patch("messageinfra.scheduler.datetime", _FakeDTEarly),
+        ):
+            await scheduler._check_and_run_daily_summary()
+
+        assert "last_daily_summary_date" not in memory
+
+        # At 14:30 — should run
+        fixed_after = datetime(2026, 5, 28, 14, 30, 0)
+        _FakeDTAfter = _make_fake_datetime(fixed_after)
+
+        with (
+            patch.object(scheduler._storage, "memory_get", new=fake_get),
+            patch.object(scheduler._storage, "memory_set", new=fake_set),
+            patch.object(scheduler._storage, "items_in_window", new_callable=AsyncMock, return_value=[]),
+            patch("messageinfra.scheduler.datetime", _FakeDTAfter),
+        ):
+            await scheduler._check_and_run_daily_summary()
+
+        assert memory.get("last_daily_summary_date") == "2026-05-28"
+
+    @pytest.mark.asyncio
+    async def test_handles_missing_briefing(self, tmp_db_path: str) -> None:
+        """Daily summary still generates with empty narrative when no latest_briefing."""
+        import json
+
+        scheduler = Scheduler(storage_path=tmp_db_path)
+        memory: dict[str, str] = {}
+
+        async def fake_get(key):
+            return memory.get(key)
+
+        async def fake_set(key, value):
+            memory[key] = value
+
+        fixed_now = datetime(2026, 5, 28, 9, 5, 0)
+        _FakeDT = _make_fake_datetime(fixed_now)
+
+        with (
+            patch.object(scheduler._storage, "memory_get", new=fake_get),
+            patch.object(scheduler._storage, "memory_set", new=fake_set),
+            patch.object(scheduler._storage, "items_in_window", new_callable=AsyncMock, return_value=[]),
+            patch("messageinfra.scheduler.datetime", _FakeDT),
+        ):
+            await scheduler._check_and_run_daily_summary()
+
+        digest_raw = memory.get("daily_digest_2026-05-28")
+        assert digest_raw is not None
+        digest = json.loads(digest_raw)
+        assert digest["executive_summary"] == ""
+        assert digest["must_read"] == []
+        assert digest["items_count"] == 0
+
+
+class TestPrecomputeCaches:
+    """Tests for Scheduler._precompute_caches — populates dashboard caches."""
+
+    @pytest.mark.asyncio
+    async def test_writes_digest_and_trends_keys(self, tmp_db_path: str) -> None:
+        """_precompute_caches writes cache:digest:24h, cache:digest:48h, cache:trends:168h."""
+        import json
+
+        scheduler = Scheduler(storage_path=tmp_db_path)
+
+        sample_items = [
+            {
+                "id": "x",
+                "title": "T",
+                "source": "rss",
+                "urgency": "high",
+                "topics": ["ai"],
+                "summary": "",
+                "filter_score": 0.9,
+                "credibility_score": 0.8,
+                "processed_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ]
+
+        memory: dict[str, str] = {}
+
+        async def fake_set(key, value):
+            memory[key] = value
+
+        with (
+            patch.object(
+                scheduler._storage,
+                "items_in_window",
+                new_callable=AsyncMock,
+                return_value=sample_items,
+            ),
+            patch.object(
+                scheduler._storage,
+                "memory_set",
+                new=fake_set,
+            ),
+            patch.object(
+                scheduler._trend,
+                "analyze_trends",
+                new_callable=AsyncMock,
+                return_value=TrendReport(period_hours=24, total_items=1, high_urgency_count=1),
+            ),
+            patch.object(
+                scheduler._trend,
+                "detect_emerging_topics",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+        ):
+            await scheduler._precompute_caches()
+
+        # All three cache keys present
+        assert "cache:digest:24h" in memory
+        assert "cache:digest:48h" in memory
+        assert "cache:trends:168h" in memory
+
+        # Each payload is valid JSON with the expected shape
+        digest_24 = json.loads(memory["cache:digest:24h"])
+        assert digest_24["hours"] == 24
+        assert digest_24["total_items"] == 1
+        assert "items" in digest_24
+        assert "trends" in digest_24
+        assert "cached_at" in digest_24
+
+        trends_168 = json.loads(memory["cache:trends:168h"])
+        assert trends_168["hours"] == 168
+        assert "top_topics" in trends_168
+        assert "cached_at" in trends_168
+
+    @pytest.mark.asyncio
+    async def test_handles_trend_failure(self, tmp_db_path: str) -> None:
+        """_precompute_caches still writes digest cache when trend analysis fails."""
+        import json
+
+        scheduler = Scheduler(storage_path=tmp_db_path)
+        memory: dict[str, str] = {}
+
+        async def fake_set(key, value):
+            memory[key] = value
+
+        with (
+            patch.object(
+                scheduler._storage,
+                "items_in_window",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+            patch.object(
+                scheduler._storage,
+                "memory_set",
+                new=fake_set,
+            ),
+            patch.object(
+                scheduler._trend,
+                "analyze_trends",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("trend engine down"),
+            ),
+            patch.object(
+                scheduler._trend,
+                "detect_emerging_topics",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("emerging down"),
+            ),
+        ):
+            await scheduler._precompute_caches()
+
+        # Digest caches still written with empty trend section
+        assert "cache:digest:24h" in memory
+        digest = json.loads(memory["cache:digest:24h"])
+        assert digest["total_items"] == 0
+        assert digest["trends"]["top_topics"] == []
+        assert digest["trends"]["high_urgency_count"] == 0
+        # Trends key skipped because analyze_trends raised
+        assert "cache:trends:168h" not in memory
+
+    @pytest.mark.asyncio
+    async def test_storage_failure_is_non_fatal(self, tmp_db_path: str) -> None:
+        """_precompute_caches swallows storage exceptions silently."""
+        scheduler = Scheduler(storage_path=tmp_db_path)
+
+        with (
+            patch.object(
+                scheduler._storage,
+                "items_in_window",
+                new_callable=AsyncMock,
+                side_effect=OSError("disk gone"),
+            ),
+            patch.object(
+                scheduler._storage,
+                "memory_set",
+                new_callable=AsyncMock,
+            ),
+            patch.object(
+                scheduler._trend,
+                "analyze_trends",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("also down"),
+            ),
+            patch.object(
+                scheduler._trend,
+                "detect_emerging_topics",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+        ):
+            # Should not raise even when everything below fails
+            await scheduler._precompute_caches()
+
+    @pytest.mark.asyncio
+    async def test_run_once_invokes_precompute(self, tmp_db_path: str) -> None:
+        """run_once calls _precompute_caches at the end of the cycle."""
+        source = _make_source(items=[])
+        scheduler = Scheduler(storage_path=tmp_db_path)
+
+        with (
+            patch.object(scheduler._registry, "by_topics", return_value=[source]),
+            patch.object(
+                scheduler,
+                "_precompute_caches",
+                new_callable=AsyncMock,
+            ) as mock_precompute,
+        ):
+            await scheduler.run_once()
+
+        mock_precompute.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_cache_survives_after_storage_close(
+        self, tmp_db_path: str
+    ) -> None:
+        """Cache written to SQLite is readable after closing + reopening the
+        same database file (i.e. it persists across scheduler restarts)."""
+        from messageinfra.storage import Storage
+
+        # First scheduler — write a cache via a real Storage instance
+        scheduler = Scheduler(storage_path=tmp_db_path)
+        await scheduler._storage.open()
+
+        with (
+            patch.object(
+                scheduler._storage,
+                "items_in_window",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+            patch.object(
+                scheduler._trend,
+                "analyze_trends",
+                new_callable=AsyncMock,
+                return_value=TrendReport(period_hours=24, total_items=0),
+            ),
+            patch.object(
+                scheduler._trend,
+                "detect_emerging_topics",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+        ):
+            await scheduler._precompute_caches()
+
+        await scheduler._storage.close()
+
+        # Second instance — read the value back
+        storage2 = Storage(tmp_db_path)
+        await storage2.open()
+        try:
+            raw = await storage2.memory_get("cache:digest:24h")
+            assert raw is not None
+            import json
+            blob = json.loads(raw)
+            assert blob["hours"] == 24
+        finally:
+            await storage2.close()
 
 
 class TestEmptyTopics:

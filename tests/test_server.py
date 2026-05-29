@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -57,11 +58,15 @@ def _reset_server_globals():
     srv._task_manager = None
     srv._storage = None
     srv._trend = None
+    srv._scheduler = None
+    # Reset rate limiter state so tests don't interfere with each other
+    srv._rate_limiter._calls.clear()
     yield
     srv._pipeline = None
     srv._task_manager = None
     srv._storage = None
     srv._trend = None
+    srv._scheduler = None
 
 
 @pytest.fixture()
@@ -89,11 +94,34 @@ async def client():
 
 class TestHealthEndpoint:
     async def test_health_ok(self, client):
+        import messageinfra.server as srv
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.count_items = AsyncMock(return_value={"total": 42, "passed": 30, "filtered_out": 12})
+        srv._storage = mock_storage
+
         resp = await client.get("/api/v1/health")
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "ok"
         assert "version" in data
+        assert data["storage"] == "connected"
+        assert data["item_count"] == 42
+
+    async def test_health_degraded_when_storage_unavailable(self, client):
+        import messageinfra.server as srv
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.count_items = AsyncMock(side_effect=RuntimeError("db error"))
+        srv._storage = mock_storage
+
+        resp = await client.get("/api/v1/health")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "degraded"
+        assert data["storage"] == "unavailable"
 
 
 # ---------------------------------------------------------------------------
@@ -160,6 +188,42 @@ class TestProcessSyncEndpoint:
             headers={"Content-Type": "application/json"},
         )
         assert resp.status_code == 422
+
+    async def test_process_rejects_malformed_content_length(self, client, mock_pipeline):
+        resp = await client.post(
+            "/api/v1/process",
+            content=b"{}",
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": "not-a-number",
+            },
+        )
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == "Invalid Content-Length"
+
+    async def test_process_rejects_oversized_content_length(self, client, mock_pipeline):
+        resp = await client.post(
+            "/api/v1/process",
+            content=b"{}",
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(10 * 1024 * 1024 + 1),
+            },
+        )
+        assert resp.status_code == 413
+        assert resp.json()["detail"] == "Request body too large"
+
+    async def test_process_rejects_chunked_body(self, client, mock_pipeline):
+        resp = await client.post(
+            "/api/v1/process",
+            content=b"{}",
+            headers={
+                "Content-Type": "application/json",
+                "Transfer-Encoding": "chunked",
+            },
+        )
+        assert resp.status_code == 411
+        assert resp.json()["detail"] == "Chunked request bodies are not supported"
 
     async def test_process_pipeline_error_returns_500(self, client):
         """When the pipeline raises an unhandled error, the endpoint returns 500."""
@@ -245,6 +309,73 @@ class TestPollTaskEndpoint:
 
 
 # ---------------------------------------------------------------------------
+# Search endpoint
+# ---------------------------------------------------------------------------
+
+
+class TestSearchEndpoint:
+    async def test_search_requires_query(self, client):
+        response = await client.get("/api/v1/search")
+        assert response.status_code == 400
+
+    async def test_search_short_query(self, client):
+        response = await client.get("/api/v1/search?q=a")
+        assert response.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# Fetch endpoint
+# ---------------------------------------------------------------------------
+
+
+class TestFetchEndpoint:
+    async def test_fetch_scheduler_not_running(self, client):
+        """POST /api/v1/fetch returns 503 when scheduler is not running."""
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        srv._storage = mock_storage
+
+        mock_scheduler = MagicMock()
+        mock_scheduler.is_running = False
+        srv._scheduler = mock_scheduler
+
+        resp = await client.post("/api/v1/fetch")
+        assert resp.status_code == 503
+        data = resp.json()
+        assert "not running" in data["detail"].lower()
+
+    async def test_fetch_success(self, client):
+        """POST /api/v1/fetch returns completed response when scheduler runs."""
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        srv._storage = mock_storage
+
+        mock_response = MagicMock()
+        mock_response.stats.total = 5
+        mock_response.stats.filtered_in = 3
+        mock_response.stats.processing_time_ms = 120
+
+        mock_scheduler = MagicMock()
+        mock_scheduler.is_running = True
+        mock_scheduler.run_once = AsyncMock(return_value=mock_response)
+        srv._scheduler = mock_scheduler
+
+        resp = await client.post("/api/v1/fetch")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "completed"
+        assert data["total"] == 5
+        assert data["filtered_in"] == 3
+        assert data["processing_time_ms"] == 120
+
+
+# ---------------------------------------------------------------------------
 # Nonexistent routes
 # ---------------------------------------------------------------------------
 
@@ -259,8 +390,8 @@ class TestNotFoundRoutes:
         assert resp.status_code in (404, 405)
 
     async def test_root_path(self, client):
-        resp = await client.get("/")
-        assert resp.status_code == 404
+        resp = await client.get("/", follow_redirects=False)
+        assert resp.status_code == 307
 
 
 # ---------------------------------------------------------------------------
@@ -277,11 +408,14 @@ class TestDigestEndpoint:
         mock_storage = AsyncMock()
         mock_storage.open = AsyncMock()
         mock_storage.close = AsyncMock()
-        mock_storage.recent_items = AsyncMock(return_value=[
+        mock_storage.memory_get = AsyncMock(return_value=None)
+        mock_storage.items_in_window = AsyncMock(return_value=[
             {
                 "id": "abc123",
                 "title": "Test Item",
                 "source": "rss",
+                "filter_score": 0.9,
+                "urgency": "high",
                 "processed_at": "2099-01-01T00:00:00+00:00",
             }
         ])
@@ -336,7 +470,8 @@ class TestDigestEndpoint:
         mock_storage = AsyncMock()
         mock_storage.open = AsyncMock()
         mock_storage.close = AsyncMock()
-        mock_storage.recent_items = AsyncMock(return_value=[])
+        mock_storage.memory_get = AsyncMock(return_value=None)
+        mock_storage.items_in_window = AsyncMock(return_value=[])
 
         mock_trend = AsyncMock()
         mock_trend.analyze_trends = AsyncMock(side_effect=RuntimeError("boom"))
@@ -360,7 +495,8 @@ class TestDigestEndpoint:
         mock_storage = AsyncMock()
         mock_storage.open = AsyncMock()
         mock_storage.close = AsyncMock()
-        mock_storage.recent_items = AsyncMock(return_value=[])
+        mock_storage.memory_get = AsyncMock(return_value=None)
+        mock_storage.items_in_window = AsyncMock(return_value=[])
 
         mock_trend = AsyncMock()
         mock_trend.analyze_trends = AsyncMock(return_value=TrendReport(
@@ -376,6 +512,60 @@ class TestDigestEndpoint:
         data = resp.json()
         assert data["hours"] == 24
 
+    async def test_digest_sort_time(self, client):
+        """GET /api/v1/digest?sort=time passes sort_by='time' to storage."""
+        import messageinfra.server as srv
+        from messageinfra.models import TrendReport
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.items_in_window = AsyncMock(return_value=[])
+        mock_storage.memory_get = AsyncMock(return_value=None)
+
+        mock_trend = AsyncMock()
+        mock_trend.analyze_trends = AsyncMock(return_value=TrendReport(
+            period_hours=24, total_items=0,
+        ))
+        mock_trend.detect_emerging_topics = AsyncMock(return_value=[])
+
+        srv._storage = mock_storage
+        srv._trend = mock_trend
+
+        resp = await client.get("/api/v1/digest", params={"hours": 24, "sort": "time"})
+        assert resp.status_code == 200
+        # sort=time bypasses cache and queries storage with sort_by="time"
+        mock_storage.items_in_window.assert_awaited_once_with(
+            24, sort_by="time", limit=100,
+        )
+
+    async def test_digest_sort_relevance_default(self, client):
+        """GET /api/v1/digest without sort param defaults to relevance sorting."""
+        import messageinfra.server as srv
+        from messageinfra.models import TrendReport
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.items_in_window = AsyncMock(return_value=[])
+        # No cache present → falls through to live computation
+        mock_storage.memory_get = AsyncMock(return_value=None)
+
+        mock_trend = AsyncMock()
+        mock_trend.analyze_trends = AsyncMock(return_value=TrendReport(
+            period_hours=24, total_items=0,
+        ))
+        mock_trend.detect_emerging_topics = AsyncMock(return_value=[])
+
+        srv._storage = mock_storage
+        srv._trend = mock_trend
+
+        resp = await client.get("/api/v1/digest")
+        assert resp.status_code == 200
+        mock_storage.items_in_window.assert_awaited_once_with(
+            24, sort_by="relevance", limit=100,
+        )
+
     async def test_digest_invalid_hours_type(self, client):
         """GET /api/v1/digest?hours=abc returns 422 validation error."""
         import messageinfra.server as srv
@@ -388,14 +578,19 @@ class TestDigestEndpoint:
         resp = await client.get("/api/v1/digest", params={"hours": "abc"})
         assert resp.status_code == 422
 
+    async def test_digest_rejects_out_of_range_hours(self, client):
+        resp = await client.get("/api/v1/digest", params={"hours": 0})
+        assert resp.status_code == 422
+
     async def test_digest_storage_failure(self, client):
-        """When storage.recent_items raises, the error propagates (unhandled)."""
+        """When storage.items_in_window raises, the error propagates (unhandled)."""
         import messageinfra.server as srv
 
         mock_storage = AsyncMock()
         mock_storage.open = AsyncMock()
         mock_storage.close = AsyncMock()
-        mock_storage.recent_items = AsyncMock(
+        mock_storage.memory_get = AsyncMock(return_value=None)
+        mock_storage.items_in_window = AsyncMock(
             side_effect=RuntimeError("database corrupted"),
         )
 
@@ -405,6 +600,316 @@ class TestDigestEndpoint:
 
         with pytest.raises(RuntimeError, match="database corrupted"):
             await client.get("/api/v1/digest")
+
+
+# ---------------------------------------------------------------------------
+# Cache-backed digest + trends endpoints
+# ---------------------------------------------------------------------------
+
+
+class TestDigestCache:
+    """Tests for the cache layer that speeds up /api/v1/digest."""
+
+    @staticmethod
+    def _fresh_cache_payload(hours: int = 24, age_seconds: int = 60) -> str:
+        """Build a JSON cache blob with ``cached_at`` set to *now - age_seconds*."""
+        import json
+        from datetime import datetime, timedelta, timezone
+
+        cached_at = datetime.now(timezone.utc) - timedelta(seconds=age_seconds)
+        payload = {
+            "hours": hours,
+            "total_items": 3,
+            "items": [
+                {"id": f"item-{i}", "title": f"Cached {i}", "source": "rss"}
+                for i in range(3)
+            ],
+            "trends": {
+                "top_topics": [{"topic": "AI", "count": 5}],
+                "emerging": [],
+                "high_urgency_count": 1,
+            },
+            "cached_at": cached_at.isoformat(),
+        }
+        return json.dumps(payload, ensure_ascii=False)
+
+    async def test_digest_returns_cached_when_fresh(self, client):
+        """A fresh cache entry skips items_in_window and trend computation."""
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.memory_get = AsyncMock(
+            return_value=self._fresh_cache_payload(hours=24, age_seconds=30),
+        )
+        mock_storage.items_in_window = AsyncMock()  # should NOT be called
+
+        mock_trend = AsyncMock()
+        srv._storage = mock_storage
+        srv._trend = mock_trend
+
+        resp = await client.get("/api/v1/digest", params={"hours": 24})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["cache_hit"] is True
+        assert data["cache_age_seconds"] >= 0
+        assert data["total_items"] == 3
+        assert len(data["items"]) == 3
+        # The live path was never invoked
+        mock_storage.items_in_window.assert_not_awaited()
+        mock_trend.analyze_trends.assert_not_awaited()
+
+    async def test_digest_fresh_param_bypasses_cache(self, client):
+        """fresh=true forces live recomputation even when cache exists."""
+        import messageinfra.server as srv
+        from messageinfra.models import TrendReport
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.memory_get = AsyncMock(
+            return_value=self._fresh_cache_payload(hours=24, age_seconds=30),
+        )
+        mock_storage.items_in_window = AsyncMock(return_value=[])
+
+        mock_trend = AsyncMock()
+        mock_trend.analyze_trends = AsyncMock(
+            return_value=TrendReport(period_hours=24, total_items=0),
+        )
+        mock_trend.detect_emerging_topics = AsyncMock(return_value=[])
+
+        srv._storage = mock_storage
+        srv._trend = mock_trend
+
+        resp = await client.get("/api/v1/digest", params={"hours": 24, "fresh": "true"})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert "cache_hit" not in data  # live path
+        mock_storage.items_in_window.assert_awaited_once()
+        mock_trend.analyze_trends.assert_awaited_once()
+
+    async def test_digest_stale_cache_falls_through(self, client):
+        """Cache older than TTL is ignored and live path runs."""
+        import messageinfra.server as srv
+        from messageinfra.models import TrendReport
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        # Use a value safely beyond the configured TTL
+        stale_age = srv._CACHE_TTL_SECONDS + 3600
+        mock_storage.memory_get = AsyncMock(
+            return_value=self._fresh_cache_payload(hours=24, age_seconds=stale_age),
+        )
+        mock_storage.items_in_window = AsyncMock(return_value=[])
+
+        mock_trend = AsyncMock()
+        mock_trend.analyze_trends = AsyncMock(
+            return_value=TrendReport(period_hours=24, total_items=0),
+        )
+        mock_trend.detect_emerging_topics = AsyncMock(return_value=[])
+
+        srv._storage = mock_storage
+        srv._trend = mock_trend
+
+        resp = await client.get("/api/v1/digest", params={"hours": 24})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert "cache_hit" not in data
+        mock_storage.items_in_window.assert_awaited_once()
+
+    async def test_digest_missing_cache_falls_through(self, client):
+        """When memory_get returns None, live computation runs."""
+        import messageinfra.server as srv
+        from messageinfra.models import TrendReport
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.memory_get = AsyncMock(return_value=None)
+        mock_storage.items_in_window = AsyncMock(return_value=[])
+
+        mock_trend = AsyncMock()
+        mock_trend.analyze_trends = AsyncMock(
+            return_value=TrendReport(period_hours=24, total_items=0),
+        )
+        mock_trend.detect_emerging_topics = AsyncMock(return_value=[])
+
+        srv._storage = mock_storage
+        srv._trend = mock_trend
+
+        resp = await client.get("/api/v1/digest", params={"hours": 24})
+        assert resp.status_code == 200
+        mock_storage.items_in_window.assert_awaited_once()
+
+    async def test_digest_corrupt_cache_falls_through(self, client):
+        """Malformed JSON in the cache slot is ignored, live path runs."""
+        import messageinfra.server as srv
+        from messageinfra.models import TrendReport
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.memory_get = AsyncMock(return_value="not-json{{{")
+        mock_storage.items_in_window = AsyncMock(return_value=[])
+
+        mock_trend = AsyncMock()
+        mock_trend.analyze_trends = AsyncMock(
+            return_value=TrendReport(period_hours=24, total_items=0),
+        )
+        mock_trend.detect_emerging_topics = AsyncMock(return_value=[])
+
+        srv._storage = mock_storage
+        srv._trend = mock_trend
+
+        resp = await client.get("/api/v1/digest", params={"hours": 24})
+        assert resp.status_code == 200
+        mock_storage.items_in_window.assert_awaited_once()
+
+    async def test_digest_uncommon_hours_skips_cache(self, client):
+        """hours=72 is not a cached window — cache is not consulted."""
+        import messageinfra.server as srv
+        from messageinfra.models import TrendReport
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.memory_get = AsyncMock(
+            return_value=self._fresh_cache_payload(hours=24, age_seconds=30),
+        )
+        mock_storage.items_in_window = AsyncMock(return_value=[])
+
+        mock_trend = AsyncMock()
+        mock_trend.analyze_trends = AsyncMock(
+            return_value=TrendReport(period_hours=72, total_items=0),
+        )
+        mock_trend.detect_emerging_topics = AsyncMock(return_value=[])
+
+        srv._storage = mock_storage
+        srv._trend = mock_trend
+
+        resp = await client.get("/api/v1/digest", params={"hours": 72})
+        assert resp.status_code == 200
+        # memory_get must not even be called for uncommon windows
+        mock_storage.memory_get.assert_not_awaited()
+        mock_storage.items_in_window.assert_awaited_once()
+
+    async def test_digest_cache_honours_limit(self, client):
+        """limit query param truncates the cached items list."""
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.memory_get = AsyncMock(
+            return_value=self._fresh_cache_payload(hours=24, age_seconds=10),
+        )
+
+        srv._storage = mock_storage
+
+        resp = await client.get("/api/v1/digest", params={"hours": 24, "limit": 1})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["cache_hit"] is True
+        assert len(data["items"]) == 1
+
+
+class TestTrendsCache:
+    """Tests for the cache layer behind /api/v1/trends."""
+
+    @staticmethod
+    def _fresh_trends_cache(age_seconds: int = 60) -> str:
+        import json
+        from datetime import datetime, timedelta, timezone
+
+        cached_at = datetime.now(timezone.utc) - timedelta(seconds=age_seconds)
+        payload = {
+            "hours": 168,
+            "period_hours": 168,
+            "total_items": 42,
+            "top_topics": [{"topic": "crypto", "count": 10}],
+            "source_breakdown": {"rss": 30},
+            "urgency_breakdown": {},
+            "high_urgency_count": 5,
+            "low_credibility_count": 3,
+            "emerging": [{"topic": "web5", "current_count": 8}],
+            "cached_at": cached_at.isoformat(),
+        }
+        return json.dumps(payload, ensure_ascii=False)
+
+    async def test_trends_returns_cached(self, client):
+        """Fresh trends cache short-circuits the trend engine."""
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.memory_get = AsyncMock(
+            return_value=self._fresh_trends_cache(age_seconds=30),
+        )
+
+        mock_trend = AsyncMock()
+        srv._storage = mock_storage
+        srv._trend = mock_trend
+
+        resp = await client.get("/api/v1/trends", params={"hours": 168})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["cache_hit"] is True
+        assert data["total_items"] == 42
+        mock_trend.analyze_trends.assert_not_awaited()
+
+    async def test_trends_fresh_param_bypasses_cache(self, client):
+        """fresh=true skips the cache for /trends as well."""
+        import messageinfra.server as srv
+        from messageinfra.models import TrendReport
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.memory_get = AsyncMock(
+            return_value=self._fresh_trends_cache(age_seconds=30),
+        )
+
+        mock_trend = AsyncMock()
+        mock_trend.analyze_trends = AsyncMock(
+            return_value=TrendReport(period_hours=168, total_items=0),
+        )
+        mock_trend.detect_emerging_topics = AsyncMock(return_value=[])
+
+        srv._storage = mock_storage
+        srv._trend = mock_trend
+
+        resp = await client.get("/api/v1/trends", params={"hours": 168, "fresh": "true"})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert "cache_hit" not in data
+        mock_trend.analyze_trends.assert_awaited_once()
+
+    async def test_trends_uncommon_hours_skips_cache(self, client):
+        """Non-168h windows always go live."""
+        import messageinfra.server as srv
+        from messageinfra.models import TrendReport
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.memory_get = AsyncMock(return_value=self._fresh_trends_cache())
+
+        mock_trend = AsyncMock()
+        mock_trend.analyze_trends = AsyncMock(
+            return_value=TrendReport(period_hours=24, total_items=0),
+        )
+        mock_trend.detect_emerging_topics = AsyncMock(return_value=[])
+
+        srv._storage = mock_storage
+        srv._trend = mock_trend
+
+        resp = await client.get("/api/v1/trends", params={"hours": 24})
+        assert resp.status_code == 200
+        mock_storage.memory_get.assert_not_awaited()
+        mock_trend.analyze_trends.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
@@ -532,6 +1037,10 @@ class TestTrendsEndpoint:
         resp = await client.get("/api/v1/trends", params={"hours": "abc"})
         assert resp.status_code == 422
 
+    async def test_trends_rejects_out_of_range_hours(self, client):
+        resp = await client.get("/api/v1/trends", params={"hours": 0})
+        assert resp.status_code == 422
+
     async def test_trends_partial_failure(self, client):
         """When detect_emerging_topics raises, endpoint returns 500."""
         import messageinfra.server as srv
@@ -555,3 +1064,562 @@ class TestTrendsEndpoint:
         assert resp.status_code == 500
         data = resp.json()
         assert data["detail"] == "Trend analysis failed"
+
+
+# ---------------------------------------------------------------------------
+# Dashboard routes
+# ---------------------------------------------------------------------------
+
+
+class TestDashboardRoutes:
+    async def test_root_redirects_to_dashboard(self, client):
+        """GET / returns 307 redirect to /dashboard."""
+        resp = await client.get("/", follow_redirects=False)
+        assert resp.status_code == 307
+        assert resp.headers["location"] == "/dashboard"
+
+    async def test_dashboard_returns_html(self, client, tmp_path, monkeypatch):
+        """GET /dashboard returns 200 with HTML when index.html exists."""
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        srv._storage = mock_storage
+
+        # Serve from an isolated static dir so the test never overwrites repo assets.
+        static_dir = tmp_path / "static"
+        monkeypatch.setattr(srv, "_STATIC_DIR", static_dir)
+        static_dir.mkdir(parents=True, exist_ok=True)
+        html_file = static_dir / "index.html"
+        html_file.write_text("<html><body>Dashboard</body></html>")
+
+        resp = await client.get("/dashboard")
+        assert resp.status_code == 200
+        assert "text/html" in resp.headers["content-type"]
+        assert "Dashboard" in resp.text
+
+    async def test_dashboard_missing_returns_404(self, client, tmp_path, monkeypatch):
+        """GET /dashboard returns 404 when index.html does not exist."""
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        srv._storage = mock_storage
+
+        static_dir = tmp_path / "missing-static"
+        monkeypatch.setattr(srv, "_STATIC_DIR", static_dir)
+
+        resp = await client.get("/dashboard")
+        assert resp.status_code == 404
+        data = resp.json()
+        assert data["detail"] == "Dashboard not found"
+
+
+# ---------------------------------------------------------------------------
+# Scheduler status endpoint
+# ---------------------------------------------------------------------------
+
+
+class TestBriefingEndpoint:
+    async def test_briefing_endpoint_empty(self, client):
+        """GET /api/v1/briefing returns available=False when no briefing stored."""
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.memory_get = AsyncMock(return_value=None)
+        srv._storage = mock_storage
+
+        resp = await client.get("/api/v1/briefing")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is False
+        assert "暂无简报" in data["message"]
+
+
+class TestDailyDigestEndpoint:
+    async def test_daily_digest_returns_stored(self, client):
+        """GET /api/v1/daily-digest returns the stored payload when available."""
+        import json
+        import messageinfra.server as srv
+        from datetime import datetime
+
+        today = datetime.now().strftime("%Y-%m-%d")
+        payload = {
+            "date": today,
+            "generated_at": "2026-05-28T09:00:00+00:00",
+            "items_count": 42,
+            "executive_summary": "今天的重点",
+            "must_read": [],
+            "topic_insights": [],
+            "key_trends": [],
+            "action_items": [],
+            "skip_summary": "",
+            "is_daily": True,
+        }
+
+        async def fake_get(key):
+            if key == f"daily_digest_{today}":
+                return json.dumps(payload)
+            return None
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.memory_get = AsyncMock(side_effect=fake_get)
+        srv._storage = mock_storage
+
+        resp = await client.get("/api/v1/daily-digest")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is True
+        assert data["date"] == today
+        assert data["items_count"] == 42
+        assert data["executive_summary"] == "今天的重点"
+
+    async def test_daily_digest_returns_unavailable_when_missing(self, client):
+        """GET /api/v1/daily-digest returns available=False when not yet generated."""
+        import messageinfra.server as srv
+        from datetime import datetime
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.memory_get = AsyncMock(return_value=None)
+        srv._storage = mock_storage
+
+        resp = await client.get("/api/v1/daily-digest")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is False
+        assert data["date"] == datetime.now().strftime("%Y-%m-%d")
+        assert "今日简报" in data["message"]
+
+    async def test_daily_digest_specific_date(self, client):
+        """GET /api/v1/daily-digest?date=YYYY-MM-DD looks up that date's key."""
+        import json
+        import messageinfra.server as srv
+
+        target_date = "2026-05-20"
+        payload = {
+            "date": target_date,
+            "items_count": 3,
+            "executive_summary": "older summary",
+        }
+
+        async def fake_get(key):
+            if key == f"daily_digest_{target_date}":
+                return json.dumps(payload)
+            return None
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.memory_get = AsyncMock(side_effect=fake_get)
+        srv._storage = mock_storage
+
+        resp = await client.get("/api/v1/daily-digest", params={"date": target_date})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is True
+        assert data["date"] == target_date
+        assert data["items_count"] == 3
+
+    async def test_daily_digest_corrupt_payload(self, client):
+        """Corrupt JSON in memory returns available=False with a friendly message."""
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.memory_get = AsyncMock(return_value="not-json{{{")
+        srv._storage = mock_storage
+
+        resp = await client.get("/api/v1/daily-digest")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is False
+        assert "异常" in data["message"]
+
+
+class TestSearchEndpoint:
+    async def test_search_passes_bounded_limit(self, client):
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.search_items = AsyncMock(return_value=[])
+        srv._storage = mock_storage
+
+        resp = await client.get("/api/v1/search", params={"q": "ai", "limit": 50})
+        assert resp.status_code == 200
+        mock_storage.search_items.assert_awaited_once_with(
+            "ai", limit=50, source=None
+        )
+
+    async def test_search_rejects_negative_limit(self, client):
+        resp = await client.get("/api/v1/search", params={"q": "ai", "limit": -1})
+        assert resp.status_code == 422
+
+    async def test_search_rejects_unbounded_limit(self, client):
+        resp = await client.get("/api/v1/search", params={"q": "ai", "limit": 1000})
+        assert resp.status_code == 422
+
+
+class TestArchiveEndpoint:
+    async def test_archive_rejects_invalid_retention_days(self, client):
+        resp = await client.post("/api/v1/archive", params={"retention_days": -1})
+        assert resp.status_code == 422
+
+    async def test_archive_is_rate_limited(self, client):
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.archive = AsyncMock(
+            return_value={"archived": 0, "file": None, "size_bytes": 0}
+        )
+        srv._storage = mock_storage
+
+        for _ in range(10):
+            resp = await client.post("/api/v1/archive")
+            assert resp.status_code == 200
+
+        resp = await client.post("/api/v1/archive")
+        assert resp.status_code == 429
+        assert resp.json()["detail"] == "Rate limit exceeded"
+
+
+class TestSchedulerStatusEndpoint:
+    async def test_scheduler_status(self, client):
+        """GET /api/v1/scheduler returns correct structure."""
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        srv._storage = mock_storage
+
+        mock_scheduler = MagicMock()
+        mock_scheduler.is_running = False
+        mock_scheduler.run_count = 3
+        mock_scheduler.last_run_at = None
+        mock_scheduler._topics = ["ai", "tech"]
+        mock_scheduler._interval_minutes = 120
+        srv._scheduler = mock_scheduler
+
+        resp = await client.get("/api/v1/scheduler")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["is_running"] is False
+        assert data["run_count"] == 3
+        assert data["last_run_at"] is None
+        assert data["topics"] == ["ai", "tech"]
+        assert data["interval_minutes"] == 120
+
+    async def test_scheduler_status_with_last_run(self, client):
+        """GET /api/v1/scheduler includes ISO timestamp when last_run_at is set."""
+        import messageinfra.server as srv
+        from datetime import datetime, timezone
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        srv._storage = mock_storage
+
+        ts = datetime(2026, 5, 25, 12, 0, 0, tzinfo=timezone.utc)
+        mock_scheduler = MagicMock()
+        mock_scheduler.is_running = True
+        mock_scheduler.run_count = 7
+        mock_scheduler.last_run_at = ts
+        mock_scheduler._topics = ["crypto"]
+        mock_scheduler._interval_minutes = 60
+        srv._scheduler = mock_scheduler
+
+        resp = await client.get("/api/v1/scheduler")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["is_running"] is True
+        assert data["last_run_at"] == ts.isoformat()
+
+
+# ---------------------------------------------------------------------------
+# Profile endpoints
+# ---------------------------------------------------------------------------
+
+
+class TestProfileEndpoints:
+    """Tests for GET /api/v1/profile and PUT /api/v1/profile/interests."""
+
+    @pytest.fixture()
+    def temp_profile(self, tmp_path, monkeypatch):
+        """Write a temporary profile.yaml and point MESSAGEINFRA_PROFILE at it."""
+        import yaml
+
+        profile_data = {
+            "name": "TestUser",
+            "role": "tester",
+            "interests": [
+                {"topic": "AI agents", "weight": 1.0, "note": "core"},
+                {"topic": "AI safety", "weight": 0.5, "note": "secondary"},
+            ],
+            "current_focus": ["testing"],
+            "preferred_sources": ["arXiv"],
+            "min_credibility": 0.3,
+            "custom_instructions": "be concise",
+        }
+        path = tmp_path / "profile.yaml"
+        path.write_text(yaml.safe_dump(profile_data, allow_unicode=True))
+        monkeypatch.setenv("MESSAGEINFRA_PROFILE", str(path))
+        return path
+
+    async def test_get_profile_returns_data(self, client, temp_profile):
+        """GET /api/v1/profile returns profile fields when file exists."""
+        resp = await client.get("/api/v1/profile")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is True
+        assert data["name"] == "TestUser"
+        assert data["role"] == "tester"
+        assert len(data["interests"]) == 2
+        assert data["interests"][0]["topic"] == "AI agents"
+
+    async def test_get_profile_unavailable_when_missing(
+        self, client, tmp_path, monkeypatch
+    ):
+        """GET /api/v1/profile returns available=False when no profile file exists."""
+        # Point env to a nonexistent file, and chdir away from the repo
+        # so the default ./profile.yaml lookup also misses.
+        missing = tmp_path / "missing.yaml"
+        monkeypatch.setenv("MESSAGEINFRA_PROFILE", str(missing))
+        monkeypatch.chdir(tmp_path)
+        # Avoid hitting the user's real ~/.messageinfra/profile.yaml.
+        monkeypatch.setattr(Path, "home", lambda: tmp_path / "fake-home")
+
+        resp = await client.get("/api/v1/profile")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is False
+        assert "No profile" in data["message"]
+
+    async def test_put_interests_updates_file(self, client, temp_profile):
+        """PUT /api/v1/profile/interests writes new interests to the YAML file."""
+        import yaml
+
+        new_interests = [
+            {"topic": "AI agents", "weight": 1.0, "note": "core"},
+            {"topic": "AI safety", "weight": 0.9, "note": "elevated"},
+            {"topic": "MCP 生态", "weight": 0.9, "note": "tooling"},
+        ]
+        resp = await client.put(
+            "/api/v1/profile/interests",
+            json={"interests": new_interests},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "updated"
+        assert data["interests_count"] == 3
+
+        # The file was written
+        on_disk = yaml.safe_load(temp_profile.read_text(encoding="utf-8"))
+        assert len(on_disk["interests"]) == 3
+        topics = {i["topic"]: i["weight"] for i in on_disk["interests"]}
+        assert topics["AI safety"] == 0.9
+        assert "MCP 生态" in topics
+
+    async def test_put_interests_then_get_returns_updated(
+        self, client, temp_profile
+    ):
+        """After PUT, GET /api/v1/profile returns the updated interests."""
+        new_interests = [
+            {"topic": "only one", "weight": 0.75, "note": "after update"},
+        ]
+        put_resp = await client.put(
+            "/api/v1/profile/interests",
+            json={"interests": new_interests},
+        )
+        assert put_resp.status_code == 200
+
+        get_resp = await client.get("/api/v1/profile")
+        assert get_resp.status_code == 200
+        data = get_resp.json()
+        assert data["available"] is True
+        assert len(data["interests"]) == 1
+        assert data["interests"][0]["topic"] == "only one"
+        assert data["interests"][0]["weight"] == 0.75
+
+    async def test_put_interests_rejects_non_list(self, client, temp_profile):
+        resp = await client.put(
+            "/api/v1/profile/interests",
+            json={"interests": "not a list"},
+        )
+        assert resp.status_code == 400
+        assert "list" in resp.json()["detail"].lower()
+
+    async def test_put_interests_rejects_missing_topic(
+        self, client, temp_profile
+    ):
+        resp = await client.put(
+            "/api/v1/profile/interests",
+            json={"interests": [{"weight": 0.5}]},
+        )
+        assert resp.status_code == 400
+        assert "topic" in resp.json()["detail"].lower()
+
+    async def test_put_interests_rejects_weight_out_of_range(
+        self, client, temp_profile
+    ):
+        resp = await client.put(
+            "/api/v1/profile/interests",
+            json={"interests": [{"topic": "ai", "weight": 1.5}]},
+        )
+        assert resp.status_code == 400
+        assert "weight" in resp.json()["detail"].lower()
+
+    async def test_put_interests_rejects_non_dict_entry(
+        self, client, temp_profile
+    ):
+        resp = await client.put(
+            "/api/v1/profile/interests",
+            json={"interests": ["just a string"]},
+        )
+        assert resp.status_code == 400
+
+    async def test_put_interests_returns_404_when_no_profile_file(
+        self, client, tmp_path, monkeypatch
+    ):
+        """PUT returns 404 when no profile file can be found."""
+        missing = tmp_path / "nope.yaml"
+        monkeypatch.setenv("MESSAGEINFRA_PROFILE", str(missing))
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(Path, "home", lambda: tmp_path / "fake-home")
+
+        resp = await client.put(
+            "/api/v1/profile/interests",
+            json={"interests": [{"topic": "ai", "weight": 0.5}]},
+        )
+        assert resp.status_code == 404
+
+    async def test_put_interests_full_multidim_roundtrip(
+        self, client, temp_profile
+    ):
+        """PUT accepts the full multi-dimensional interest structure and
+        round-trips it through the YAML file and GET endpoint."""
+        import yaml
+
+        new_interests = [
+            {
+                "topic": "AI agents",
+                "weight": 1.0,
+                "preferred_types": ["paper", "blog", "code"],
+                "depth": "deep",
+                "time_decay": "normal",
+                "preferred_sources": ["arXiv", "GitHub"],
+                "note": "core focus",
+            },
+            {
+                "topic": "AI policy",
+                "weight": 0.6,
+                "preferred_types": ["news"],
+                "depth": "overview",
+                "time_decay": "fast",
+                "preferred_sources": ["Reuters"],
+                "note": "monitor only",
+            },
+        ]
+        resp = await client.put(
+            "/api/v1/profile/interests",
+            json={"interests": new_interests},
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["interests_count"] == 2
+
+        # File contains the full structure
+        on_disk = yaml.safe_load(temp_profile.read_text(encoding="utf-8"))
+        first = on_disk["interests"][0]
+        assert first["topic"] == "AI agents"
+        assert first["preferred_types"] == ["paper", "blog", "code"]
+        assert first["depth"] == "deep"
+        assert first["time_decay"] == "normal"
+        assert first["preferred_sources"] == ["arXiv", "GitHub"]
+
+        # GET round-trips the new dimensions
+        get_resp = await client.get("/api/v1/profile")
+        assert get_resp.status_code == 200
+        got = get_resp.json()["interests"]
+        assert got[0]["depth"] == "deep"
+        assert got[1]["depth"] == "overview"
+        assert got[1]["time_decay"] == "fast"
+
+    async def test_put_interests_rejects_invalid_depth(
+        self, client, temp_profile
+    ):
+        """PUT rejects depth values outside the allowed Literal."""
+        resp = await client.put(
+            "/api/v1/profile/interests",
+            json={"interests": [
+                {"topic": "ai", "weight": 0.5, "depth": "extremely-deep"},
+            ]},
+        )
+        assert resp.status_code == 400
+        assert "depth" in resp.json()["detail"].lower()
+
+    async def test_put_interests_rejects_invalid_time_decay(
+        self, client, temp_profile
+    ):
+        """PUT rejects time_decay values outside the allowed Literal."""
+        resp = await client.put(
+            "/api/v1/profile/interests",
+            json={"interests": [
+                {"topic": "ai", "weight": 0.5, "time_decay": "glacial"},
+            ]},
+        )
+        assert resp.status_code == 400
+        assert "time_decay" in resp.json()["detail"].lower()
+
+    async def test_put_interests_hot_reloads_pipeline(
+        self, client, temp_profile
+    ):
+        """PUT updates the running scheduler's pipeline.profile in-place."""
+        import messageinfra.server as srv
+        from messageinfra.models import UserProfile
+
+        # Build a scheduler with a pipeline that already has an (old) profile.
+        old_profile = UserProfile(
+            name="Old",
+            interests=[{"topic": "old", "weight": 0.1, "note": ""}],
+        )
+        mock_pipeline = MagicMock()
+        mock_pipeline.profile = old_profile
+
+        mock_scheduler = MagicMock()
+        mock_scheduler._pipeline = mock_pipeline
+        srv._scheduler = mock_scheduler
+
+        new_interests = [
+            {"topic": "hot-reload", "weight": 0.95, "note": "after PUT"},
+        ]
+        resp = await client.put(
+            "/api/v1/profile/interests",
+            json={"interests": new_interests},
+        )
+        assert resp.status_code == 200
+
+        # The pipeline's profile attribute was reassigned to a freshly
+        # loaded UserProfile that contains the new interests. Defaults for
+        # the new multi-dimensional fields are filled in by the Interest
+        # validator before persistence.
+        assert isinstance(mock_pipeline.profile, UserProfile)
+        assert len(mock_pipeline.profile.interests) == 1
+        reloaded = mock_pipeline.profile.interests[0]
+        assert reloaded["topic"] == "hot-reload"
+        assert reloaded["weight"] == 0.95
+        assert reloaded["note"] == "after PUT"
+        # New dimensions get their defaults filled in.
+        assert reloaded["depth"] == "balanced"
+        assert reloaded["time_decay"] == "normal"

@@ -9,7 +9,9 @@ from unittest.mock import AsyncMock
 import pytest
 
 from messageinfra.models import (
+    Analysis,
     Classification,
+    Credibility,
     EmergingTopic,
     FilterResult,
     InfoItem,
@@ -38,10 +40,14 @@ def _make_processed_item(
     urgency: str = "low",
     passed: bool = True,
     score: float = 0.8,
+    credibility_score: float | None = None,
     processed_at: datetime | None = None,
 ) -> ProcessedItem:
     """Create a ProcessedItem with classification for storage."""
     item = make_item(source=source, content=content, title=title)
+    analysis = None
+    if credibility_score is not None:
+        analysis = Analysis(credibility=Credibility(score=credibility_score))
     pi = ProcessedItem(
         original=item,
         filter_result=FilterResult(passed=passed, score=score, reason="test"),
@@ -49,6 +55,7 @@ def _make_processed_item(
             topics=topics or [],
             urgency=Urgency(urgency),
         ),
+        analysis=analysis,
     )
     if processed_at is not None:
         pi.processed_at = processed_at
@@ -236,6 +243,75 @@ class TestItemsInWindow:
             assert "ai" in items[0]["topics"]
             assert "ml" in items[0]["topics"]
 
+    async def test_items_in_window_sort_by_relevance(self, tmp_db_path):
+        """sort_by='relevance' returns high-urgency items first, then by score."""
+        now = datetime.now(timezone.utc)
+        async with Storage(tmp_db_path) as store:
+            low_score = _make_processed_item(
+                title="Low urgency",
+                content="low urgency content",
+                urgency="low",
+                score=0.9,
+                processed_at=now - timedelta(hours=1),
+            )
+            high_score = _make_processed_item(
+                title="High urgency",
+                content="high urgency content",
+                urgency="high",
+                score=0.5,
+                processed_at=now - timedelta(hours=2),
+            )
+            medium_high = _make_processed_item(
+                title="Medium high score",
+                content="medium high score content",
+                urgency="medium",
+                score=0.95,
+                processed_at=now - timedelta(hours=3),
+            )
+            medium_low = _make_processed_item(
+                title="Medium low score",
+                content="medium low score content",
+                urgency="medium",
+                score=0.3,
+                processed_at=now - timedelta(hours=4),
+            )
+            await store.save_item(low_score)
+            await store.save_item(high_score)
+            await store.save_item(medium_high)
+            await store.save_item(medium_low)
+
+            items = await store.items_in_window(24, sort_by="relevance")
+            assert len(items) == 4
+            # High urgency first
+            assert items[0]["title"] == "High urgency"
+            # Then medium sorted by filter_score DESC
+            assert items[1]["title"] == "Medium high score"
+            assert items[2]["title"] == "Medium low score"
+            # Low urgency last
+            assert items[3]["title"] == "Low urgency"
+
+    async def test_items_in_window_sort_by_time_default(self, tmp_db_path):
+        """Default sort_by='time' returns most recent first."""
+        now = datetime.now(timezone.utc)
+        async with Storage(tmp_db_path) as store:
+            older = _make_processed_item(
+                title="Older",
+                content="older content",
+                processed_at=now - timedelta(hours=5),
+            )
+            newer = _make_processed_item(
+                title="Newer",
+                content="newer content",
+                processed_at=now - timedelta(hours=1),
+            )
+            await store.save_item(older)
+            await store.save_item(newer)
+
+            items = await store.items_in_window(24)
+            assert len(items) == 2
+            assert items[0]["title"] == "Newer"
+            assert items[1]["title"] == "Older"
+
 
 # ---------------------------------------------------------------------------
 # analyze_trends
@@ -407,16 +483,16 @@ class TestAnalyzeTrends:
     async def test_low_credibility_count(self, tmp_db_path):
         now = datetime.now(timezone.utc)
         async with Storage(tmp_db_path) as store:
-            # Items with low filter_score count as low credibility
+            # Items with low credibility_score count as low credibility
             for i in range(3):
                 await store.save_item(_make_processed_item(
                     title=f"LowCred {i}", content=f"lowcred content {i}",
-                    score=0.2, processed_at=now - timedelta(hours=i),
+                    credibility_score=0.2, processed_at=now - timedelta(hours=i),
                 ))
             for i in range(5):
                 await store.save_item(_make_processed_item(
                     title=f"HighCred {i}", content=f"highcred content {i}",
-                    score=0.9, processed_at=now - timedelta(hours=i),
+                    credibility_score=0.9, processed_at=now - timedelta(hours=i),
                 ))
 
             analyzer = TrendAnalyzer(store)

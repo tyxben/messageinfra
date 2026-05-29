@@ -91,7 +91,7 @@ class TrendAnalyzer:
             if item["urgency"] == "high":
                 high_urgency += 1
 
-            score = item.get("filter_score", 0.5)
+            score = item.get("credibility_score", 0.5)
             if score < _LOW_CREDIBILITY_THRESHOLD:
                 low_credibility += 1
 
@@ -111,8 +111,8 @@ class TrendAnalyzer:
             ]
             avg_urgency = sum(urgency_vals) / len(urgency_vals) if urgency_vals else 0.0
 
-            # Average credibility (using filter_score as proxy)
-            cred_vals = [it.get("filter_score", 0.5) for it in t_items]
+            # Average credibility
+            cred_vals = [it.get("credibility_score", 0.5) for it in t_items]
             avg_credibility = sum(cred_vals) / len(cred_vals) if cred_vals else 0.5
 
             # Direction: compare first half vs second half

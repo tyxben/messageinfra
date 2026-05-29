@@ -8,6 +8,28 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 
+def _strip_inline_comment(value: str) -> str:
+    """Strip unquoted inline comments from dotenv values."""
+    quote: str | None = None
+    escaped = False
+    for idx, char in enumerate(value):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\":
+            escaped = True
+            continue
+        if char in ("'", '"'):
+            if quote == char:
+                quote = None
+            elif quote is None:
+                quote = char
+            continue
+        if char == "#" and quote is None:
+            return value[:idx].rstrip()
+    return value.strip()
+
+
 def _load_dotenv(path: Path) -> None:
     """Minimal .env loader — no extra dependency needed."""
     import os
@@ -20,7 +42,7 @@ def _load_dotenv(path: Path) -> None:
             continue
         key, _, value = line.partition("=")
         key = key.strip()
-        value = value.strip().strip("'\"")
+        value = _strip_inline_comment(value).strip().strip("'\"")
         # Don't override existing env vars
         if key not in os.environ:
             os.environ[key] = value
@@ -57,13 +79,26 @@ class Config(BaseModel):
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
     filter_threshold: float = 0.3
     max_batch_size: int = 50
+    max_llm_concurrency: int = 6
     timeout_seconds: int = 30
+    http_timeout: int = 15  # HTTP timeout for source adapters
+    source_max_items: int = 20  # Default max items per source
 
     # Extra provider API keys keyed by provider name
     extra_providers: dict[str, str] = Field(default_factory=dict)
 
     # Source API keys (free-tier services that require auth)
     source_keys: dict[str, str] = Field(default_factory=dict)
+
+    # Archive settings
+    archive_retention_days: int = 30
+    archive_dir: str = "archives"
+
+    # Daily summary settings
+    daily_summary_hour: int = 9  # Hour of day (0-23, local time) for daily summary
+
+    # Scheduler default fetch interval (minutes). 720 = 12 hours.
+    scheduler_interval_minutes: int = 720
 
     # Path to user profile YAML (empty = auto-detect)
     profile_path: str = ""

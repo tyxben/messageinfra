@@ -102,9 +102,27 @@ def profile_to_prompt(profile: "UserProfile") -> str:
         for interest in sorted_interests:
             topic = interest.get("topic", "unknown")
             weight = interest.get("weight", 0.5)
+            depth = interest.get("depth") or ""
+            decay = interest.get("time_decay") or ""
+            preferred_types = interest.get("preferred_types") or []
+            preferred_sources = interest.get("preferred_sources") or []
             note = interest.get("note", "")
-            note_str = f" — {note}" if note else ""
-            lines.append(f"  - {topic} (weight: {weight}){note_str}")
+
+            # Header line — include non-default depth/decay inline.
+            header_extras = [f"weight: {weight}"]
+            if depth and depth != "balanced":
+                header_extras.append(f"depth: {depth}")
+            if decay and decay != "normal":
+                header_extras.append(f"decay: {decay}")
+            lines.append(f"  - {topic} ({', '.join(header_extras)})")
+
+            # Indented sub-lines — only render when non-empty.
+            if preferred_types:
+                lines.append(f"    types: {', '.join(preferred_types)}")
+            if preferred_sources:
+                lines.append(f"    sources: {', '.join(preferred_sources)}")
+            if note:
+                lines.append(f"    note: {note}")
 
     if profile.preferred_sources:
         lines.append(f"- **Preferred Sources**: {', '.join(profile.preferred_sources)}")

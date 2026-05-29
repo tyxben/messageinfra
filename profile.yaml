@@ -3,22 +3,74 @@ role: 独立开发者，arcana agent framework 作者，个人信息基础设施
 interests:
   - topic: AI agents
     weight: 1.0
+    preferred_types: [paper, blog, discussion, code]
+    depth: deep
+    time_decay: normal
+    preferred_sources: [arXiv, Hacker News, GitHub]
     note: 正在开发 arcana 框架，关注 agent 架构、tool use、ReAct 模式
   - topic: LLM infrastructure
     weight: 0.9
+    preferred_types: [paper, blog, code]
+    depth: deep
+    time_decay: normal
+    preferred_sources: [arXiv, GitHub, Hacker News]
     note: 关注 inference 优化、量化、serving、成本控制
   - topic: Python ecosystem
     weight: 0.7
+    preferred_types: [release, blog, code]
+    depth: balanced
+    time_decay: normal
+    preferred_sources: [GitHub, Hacker News]
     note: asyncio、Pydantic、httpx 等核心库的更新
   - topic: open source
     weight: 0.6
+    preferred_types: [release, blog, code]
+    depth: balanced
+    time_decay: normal
+    preferred_sources: [GitHub, Hacker News, Lobsters]
     note: 关注有潜力的新项目和趋势
   - topic: Crypto/DeFi
     weight: 0.4
+    preferred_types: [news, discussion]
+    depth: overview
+    time_decay: fast
+    preferred_sources: [Hacker News]
     note: 长期关注，非核心
   - topic: AI safety
-    weight: 0.5
+    weight: 0.9
+    preferred_types: [paper, blog]
+    depth: deep
+    time_decay: slow
+    preferred_sources: [arXiv, LessWrong]
     note: prompt injection、alignment、安全研究
+  - topic: AI 监管/政策
+    weight: 0.8
+    preferred_types: [news, blog]
+    depth: balanced
+    time_decay: fast
+    preferred_sources: [Hacker News, Reuters]
+    note: AI 安全监管、合规、政策动向、风险评估框架
+  - topic: 模型评估/基准
+    weight: 0.7
+    preferred_types: [paper, blog]
+    depth: deep
+    time_decay: slow
+    preferred_sources: [arXiv, Hugging Face]
+    note: 模型能力评估、安全基准、red teaming、evaluation suites
+  - topic: 多 agent 协作
+    weight: 0.9
+    preferred_types: [paper, blog, discussion, code]
+    depth: deep
+    time_decay: normal
+    preferred_sources: [arXiv, GitHub, Hacker News]
+    note: 多 agent 系统、协调、通信、与 arcana 直接相关
+  - topic: MCP 生态
+    weight: 0.9
+    preferred_types: [release, blog, code, discussion]
+    depth: balanced
+    time_decay: normal
+    preferred_sources: [GitHub, Hacker News]
+    note: Model Context Protocol、工具生态、agent 集成标准
 current_focus:
   - arcana v0.2 发布
   - messageinfra 个性化简报功能

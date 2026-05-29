@@ -89,8 +89,19 @@ class TestHugeContent:
     def test_info_item_large_content(self):
         big = "A" * 1_000_000
         item = InfoItem(source="big", content=big)
-        assert len(item.content) == 1_000_000
+        # Content is truncated to 50,000 chars max
+        assert len(item.content) == 50_000
         assert item.content_hash
+
+    def test_info_item_content_within_limit(self):
+        content = "A" * 50_000
+        item = InfoItem(source="ok", content=content)
+        assert len(item.content) == 50_000
+
+    def test_info_item_content_just_under_limit(self):
+        content = "A" * 49_999
+        item = InfoItem(source="ok", content=content)
+        assert len(item.content) == 49_999
 
     async def test_pipeline_large_content(self):
         big = "word " * 50_000
@@ -341,6 +352,24 @@ class TestConfig:
         with patch.dict(os.environ, {}, clear=True):
             cfg = Config.from_env(env_file="/nonexistent/.env", max_batch_size=10)
             assert cfg.max_batch_size == 10
+
+    def test_from_env_strips_unquoted_inline_comments(self, tmp_path):
+        env_file = tmp_path / ".env"
+        env_file.write_text(
+            "\n".join([
+                "MESSAGEINFRA_PROVIDER=openai # provider comment",
+                "MESSAGEINFRA_API_KEY='sk#kept' # key comment",
+                "MESSAGEINFRA_SERVER_KEY=   # required in production",
+                "NEWSAPI_API_KEY= # optional source key",
+            ])
+        )
+
+        with patch.dict(os.environ, {}, clear=True):
+            cfg = Config.from_env(env_file=str(env_file))
+            assert cfg.provider.name == "openai"
+            assert cfg.provider.api_key == "sk#kept"
+            assert os.environ["MESSAGEINFRA_SERVER_KEY"] == ""
+            assert os.environ["NEWSAPI_API_KEY"] == ""
 
     def test_build_providers_empty(self):
         cfg = Config()
