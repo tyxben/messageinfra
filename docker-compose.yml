@@ -1,0 +1,26 @@
+services:
+  messageinfra:
+    build: .
+    container_name: messageinfra
+    ports:
+      - "127.0.0.1:9990:9990"
+    volumes:
+      - messageinfra-data:/data
+      - ./profile.yaml:/app/profile.yaml:ro
+      - ./dashboard/index.html:/app/src/messageinfra/static/index.html:ro
+    env_file:
+      - .env
+    environment:
+      - MESSAGEINFRA_DB=/data/messageinfra.db
+      - MESSAGEINFRA_TOPICS=ai,tech,crypto
+      - MESSAGEINFRA_INTERVAL_MINUTES=720
+      - MESSAGEINFRA_PROFILE=/app/profile.yaml
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  messageinfra-data:

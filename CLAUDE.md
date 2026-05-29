@@ -4,13 +4,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-**messageinfra** is an information filtering, analysis, and integration agent service. It processes information items through a 4-stage pipeline (Filter → Classify → Analyze → Integrate) using LLM agents powered by the arcana framework.
+**messageinfra** is an information filtering, analysis, and integration agent service. It processes information items through a local Prefilter (dedup + keyword scoring, free) followed by a 5-LLM-stage pipeline driven by 6 agents: Filter → (Classify ∥ Analyze[split into Summarizer + Credibility] ∥ Integrate run in parallel) → Personalize (generates the personalized Chinese briefing). All agents are powered by the arcana framework.
 
 ## Build & Test Commands
 
 ```bash
 pip install -e ".[dev]"        # Install with dev deps
-python -m pytest tests/ -v     # Run all 206 tests
+python -m pytest tests/ -v     # Run all 689 tests
 python -m pytest tests/test_pipeline.py -v  # Run single test file
 ```
 
@@ -19,16 +19,18 @@ To run the HTTP server: `uvicorn messageinfra.server:app` (requires `pip install
 ## Architecture
 
 ### Pipeline (pipeline.py)
-4-stage processing. Pre-computed metadata (HTML stripping, content hashing, freshness) is included in prompts AND tools are available for agents to use during ReAct reasoning:
+Local Prefilter + 5 LLM stages. Pre-computed metadata (HTML stripping, content hashing, freshness) is included in prompts AND tools are available for agents to use during ReAct reasoning:
 
-1. **Filter** → score relevance, dedup via content hash, pass/fail
-2. **Classify** → topics, urgency, info type (runs parallel with Analyze)
-3. **Analyze** → entities, sentiment, intent, summary
+0. **Prefilter** (local, free, no LLM) → dedup + keyword relevance scoring against profile, before LLM truncation
+1. **Filter** → score relevance, pass/fail
+2. **Classify** → topics, urgency, info type — runs in parallel with Analyze + Integrate
+3. **Analyze** → two agents: **Summarizer** (entities, sentiment, intent, summary) + **Credibility** (truthfulness score/level); merged per item
 4. **Integrate** → cluster related items, unified summaries
+5. **Personalize** → final stage, sees full context from all prior stages; produces per-item recommendations AND a `BriefingOverview` (the personalized Chinese briefing)
 
 Budget is checked between stages via `runtime.budget_remaining_usd`. Context from filter stage is passed to downstream agents via `context=`.
 
-### Arcana Usage (v0.1.0b10+)
+### Arcana Usage (arcana-agent v0.4.0)
 - `runtime.run(goal, system=PROMPT, response_format=Model)` — system prompt separate from goal
 - `result.parsed` for typed structured output; `result.output` for raw string
 - Check `result.success` and `result.parsed is not None` before using
@@ -40,14 +42,16 @@ Budget is checked between stages via `runtime.budget_remaining_usd`. Context fro
 1. **Library**: `await messageinfra.process(items)` — for Python agents (openclaw)
 2. **HTTP Service**: FastAPI at `/api/v1/process` (sync) and `/api/v1/process/async` (task ID + polling)
 
+There are also: a **CLI** (`messageinfra` console script, `src/cli.py`), an **MCP server** (`src/mcp_server.py`, 6 tools: get_briefing, get_digest, get_status, get_trends, search_items, trigger_fetch), an **ECharts dashboard** at `/dashboard`, a **background scheduler** (`scheduler.py`: timed fetch + daily 9am summary + cache precompute), and **Docker deployment** (`Dockerfile` / `docker-compose.yml`).
+
 ### Storage (storage.py)
 SQLite via aiosqlite. `save_batch()` uses `executemany` for atomic batch inserts. `recent_items()` capped at 1000.
 
 ### Sources (sources/)
-Pluggable adapters implementing `Source.fetch() -> list[InfoItem]`. RSS and REST included. HTTP clients are assigned to `self._client` to prevent leaks.
+Pluggable adapters implementing `Source.fetch() -> list[InfoItem]`. ~14 adapters included (RSS, REST, HackerNews, Reddit, GitHub, arxiv, Semantic Scholar, Lobsters, Dev.to, NewsAPI, Serper, Tavily, Alpha Vantage, etc.). HTTP clients are assigned to `self._client` to prevent leaks.
 
 ### Testing
-206+ tests. arcana is stubbed in `tests/conftest.py` via a lightweight module injected into `sys.modules`. `FakeRunResult(parsed=..., success=True)` mimics `RunResult`. Budget property `budget_remaining_usd = None` must be set on manually-created `AsyncMock()` runtimes.
+689 tests. arcana is stubbed in `tests/conftest.py` via a lightweight module injected into `sys.modules`. `FakeRunResult(parsed=..., success=True)` mimics `RunResult`. Budget property `budget_remaining_usd = None` must be set on manually-created `AsyncMock()` runtimes.
 
 ## Working Rules
 
