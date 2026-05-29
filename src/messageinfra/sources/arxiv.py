@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from datetime import datetime, timezone
 
@@ -9,12 +10,13 @@ import feedparser
 import httpx
 
 from ..models import InfoItem
-from .base import Source, SourceError
+from .base import BaseHTTPSource, SourceError
+from ._dateutil import parse_date
 
 ARXIV_API = "https://export.arxiv.org/api/query"
 
 
-class ArxivSource(Source):
+class ArxivSource(BaseHTTPSource):
     """Fetch papers from ArXiv API (free, no key).
 
     Query examples:
@@ -29,10 +31,11 @@ class ArxivSource(Source):
         self,
         query: str = "cat:cs.AI",
         max_items: int = 20,
+        timeout: int = 15,
     ) -> None:
+        super().__init__(timeout=timeout, follow_redirects=True)
         self.query = query
         self.max_items = max_items
-        self._client: httpx.AsyncClient | None = None
 
     @property
     def name(self) -> str:
@@ -40,10 +43,11 @@ class ArxivSource(Source):
 
     async def fetch(self) -> list[InfoItem]:
         try:
-            if self._client is None:
-                self._client = httpx.AsyncClient(timeout=15, follow_redirects=True)
+            # ArXiv API requires ~3 s between requests to avoid 429
+            await asyncio.sleep(3)
 
-            resp = await self._client.get(
+            resp = await self._request_with_retry(
+                "GET",
                 ARXIV_API,
                 params={
                     "search_query": self.query,
@@ -53,10 +57,7 @@ class ArxivSource(Source):
                     "sortOrder": "descending",
                 },
             )
-            if resp.status_code == 429:
-                raise SourceError("ArXiv API rate limited — wait a few seconds and retry")
-            resp.raise_for_status()
-        except httpx.HTTPError as e:
+        except Exception as e:
             raise SourceError(f"ArXiv API failed: {e}") from e
 
         feed = feedparser.parse(resp.text)
@@ -77,7 +78,7 @@ class ArxivSource(Source):
                     pdf_url = href
 
             # Parse published datetime
-            ts = self._parse_date(entry)
+            ts = parse_date(None, "published", "updated", entry=entry)
 
             # Authors
             authors = ", ".join(
@@ -113,30 +114,14 @@ class ArxivSource(Source):
                         "primary_category": primary_cat,
                         "pdf_url": pdf_url,
                         "arxiv_id": arxiv_id,
+                        "paper": True,
                     },
                 )
             )
 
         return items
 
-    async def close(self) -> None:
-        if self._client:
-            await self._client.aclose()
-            self._client = None
-
     @staticmethod
     def _clean_text(text: str) -> str:
         """Strip newlines and collapse whitespace."""
         return re.sub(r"\s+", " ", text).strip()
-
-    @staticmethod
-    def _parse_date(entry: dict) -> datetime:
-        for field in ("published", "updated"):
-            raw = entry.get(field)
-            if raw:
-                try:
-                    dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-                    return dt.astimezone(timezone.utc)
-                except (ValueError, TypeError):
-                    pass
-        return datetime.now(timezone.utc)

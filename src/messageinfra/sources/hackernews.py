@@ -7,22 +7,23 @@ from datetime import datetime, timezone
 import httpx
 
 from ..models import InfoItem
-from .base import Source, SourceError
+from .base import BaseHTTPSource, SourceError
 
 HN_API = "https://hacker-news.firebaseio.com/v0"
 
 
-class HackerNewsSource(Source):
+class HackerNewsSource(BaseHTTPSource):
     """Fetch stories from Hacker News API (free, no key)."""
 
     def __init__(
         self,
         story_type: str = "top",  # top, new, best, ask, show
         max_items: int = 30,
+        timeout: int = 15,
     ) -> None:
+        super().__init__(timeout=timeout)
         self.story_type = story_type
         self.max_items = max_items
-        self._client: httpx.AsyncClient | None = None
 
     @property
     def name(self) -> str:
@@ -30,12 +31,12 @@ class HackerNewsSource(Source):
 
     async def fetch(self) -> list[InfoItem]:
         try:
-            if self._client is None:
-                self._client = httpx.AsyncClient(timeout=15)
+            client = self._ensure_client()
 
-            # Get story IDs
-            resp = await self._client.get(f"{HN_API}/{self.story_type}stories.json")
-            resp.raise_for_status()
+            # Get story IDs (retry on 429/5xx)
+            resp = await self._request_with_retry(
+                "GET", f"{HN_API}/{self.story_type}stories.json"
+            )
             story_ids: list[int] = resp.json()[: self.max_items]
 
             # Fetch each story (parallel, batch of 10)
@@ -44,7 +45,7 @@ class HackerNewsSource(Source):
                 batch = story_ids[i : i + 10]
                 results = []
                 for sid in batch:
-                    r = await self._client.get(f"{HN_API}/item/{sid}.json")
+                    r = await client.get(f"{HN_API}/item/{sid}.json")
                     if r.status_code == 200:
                         results.append(r.json())
 
@@ -80,8 +81,3 @@ class HackerNewsSource(Source):
 
         except httpx.HTTPError as e:
             raise SourceError(f"Hacker News API failed: {e}") from e
-
-    async def close(self) -> None:
-        if self._client:
-            await self._client.aclose()
-            self._client = None

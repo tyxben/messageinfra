@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-
 import httpx
 
 from ..models import InfoItem
-from .base import Source, SourceError
+from .base import BaseHTTPSource, SourceError
+from ._dateutil import parse_date
 
 LOBSTERS_BASE = "https://lobste.rs"
 
 
-class LobstersSource(Source):
+class LobstersSource(BaseHTTPSource):
     """Fetch stories from Lobste.rs JSON API (free, no key)."""
 
     def __init__(
@@ -20,11 +19,12 @@ class LobstersSource(Source):
         feed: str = "hottest",  # hottest, newest
         tag: str = "",
         max_items: int = 30,
+        timeout: int = 15,
     ) -> None:
+        super().__init__(timeout=timeout)
         self.feed = feed
         self.tag = tag
         self.max_items = max_items
-        self._client: httpx.AsyncClient | None = None
 
     @property
     def name(self) -> str:
@@ -34,15 +34,14 @@ class LobstersSource(Source):
 
     async def fetch(self) -> list[InfoItem]:
         try:
-            if self._client is None:
-                self._client = httpx.AsyncClient(timeout=15)
+            client = self._ensure_client()
 
             if self.tag:
                 url = f"{LOBSTERS_BASE}/t/{self.tag}.json"
             else:
                 url = f"{LOBSTERS_BASE}/{self.feed}.json"
 
-            resp = await self._client.get(url)
+            resp = await client.get(url)
             resp.raise_for_status()
             stories: list[dict] = resp.json()[: self.max_items]
 
@@ -56,7 +55,6 @@ class LobstersSource(Source):
                 tags = story.get("tags", [])
                 submitter = story.get("submitter_user", {})
                 username = submitter.get("username", "") if isinstance(submitter, dict) else ""
-                created_at = story.get("created_at", "")
                 comments_url = story.get("comments_url", "")
                 short_id = story.get("short_id", "")
 
@@ -68,16 +66,7 @@ class LobstersSource(Source):
                 else:
                     content = description or title
 
-                # Parse timestamp
-                if created_at:
-                    try:
-                        timestamp = datetime.fromisoformat(created_at)
-                        if timestamp.tzinfo is None:
-                            timestamp = timestamp.replace(tzinfo=timezone.utc)
-                    except (ValueError, TypeError):
-                        timestamp = datetime.now(timezone.utc)
-                else:
-                    timestamp = datetime.now(timezone.utc)
+                timestamp = parse_date(story.get("created_at"))
 
                 items.append(
                     InfoItem(
@@ -100,8 +89,3 @@ class LobstersSource(Source):
 
         except httpx.HTTPError as e:
             raise SourceError(f"Lobste.rs API failed: {e}") from e
-
-    async def close(self) -> None:
-        if self._client:
-            await self._client.aclose()
-            self._client = None

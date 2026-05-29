@@ -344,6 +344,9 @@ def build_mock_runtime(
             if personalize_output:
                 return FakeRunResult(parsed=personalize_output)
             return FakeRunResult(parsed=None, success=False)
+        if fmt is BriefingOverview:
+            # Briefing merge call — return the first briefing from the goal JSON
+            return FakeRunResult(parsed=BriefingOverview(executive_summary="merged"), success=True)
         raise ValueError(f"Unexpected response_format: {fmt}")
 
     runtime.run = AsyncMock(side_effect=_dispatch)

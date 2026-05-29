@@ -7,12 +7,12 @@ from datetime import datetime, timezone
 import httpx
 
 from ..models import InfoItem
-from .base import Source, SourceError
+from .base import BaseHTTPSource, SourceError
 
 REDDIT_BASE = "https://www.reddit.com"
 
 
-class RedditSource(Source):
+class RedditSource(BaseHTTPSource):
     """Fetch posts from a subreddit via Reddit's public JSON API."""
 
     def __init__(
@@ -21,12 +21,16 @@ class RedditSource(Source):
         sort: str = "hot",  # hot, new, top, rising
         time_filter: str = "day",  # hour, day, week, month, year, all (only for sort=top)
         max_items: int = 25,
+        timeout: int = 15,
     ) -> None:
+        super().__init__(
+            timeout=timeout,
+            headers={"User-Agent": "messageinfra/0.1 (info-radar)"},
+        )
         self.subreddit = subreddit
         self.sort = sort
         self.time_filter = time_filter
         self.max_items = max_items
-        self._client: httpx.AsyncClient | None = None
 
     @property
     def name(self) -> str:
@@ -34,18 +38,13 @@ class RedditSource(Source):
 
     async def fetch(self) -> list[InfoItem]:
         try:
-            if self._client is None:
-                self._client = httpx.AsyncClient(
-                    timeout=15,
-                    headers={"User-Agent": "messageinfra/0.1 (info-radar)"},
-                )
+            client = self._ensure_client()
 
             url = f"{REDDIT_BASE}/r/{self.subreddit}/{self.sort}.json?limit={self.max_items}&raw_json=1"
             if self.sort == "top":
                 url += f"&t={self.time_filter}"
 
-            resp = await self._client.get(url)
-            resp.raise_for_status()
+            resp = await self._request_with_retry("GET", url)
 
             children = resp.json()["data"]["children"]
 
@@ -92,8 +91,3 @@ class RedditSource(Source):
 
         except httpx.HTTPError as e:
             raise SourceError(f"Reddit API failed: {e}") from e
-
-    async def close(self) -> None:
-        if self._client:
-            await self._client.aclose()
-            self._client = None

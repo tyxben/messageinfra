@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 import httpx
 import respx
 
 from messageinfra.models import InfoItem
-from messageinfra.sources.base import Source, SourceError
+from messageinfra.sources.base import BaseHTTPSource, Source, SourceError
 from messageinfra.sources.rest import RestSource, default_extractor
 from messageinfra.sources.rss import RssSource
+from messageinfra.sources._dateutil import parse_date
 
 
 # ---------------------------------------------------------------------------
@@ -153,15 +156,55 @@ class TestRssSource:
 
     def test_parse_date_iso_format(self):
         entry = {"published": "2024-01-15T10:00:00Z"}
-        dt = RssSource._parse_date(entry)
+        dt = parse_date(None, "published", "updated", "created", entry=entry)
         assert dt.year == 2024
         assert dt.month == 1
 
     def test_parse_date_no_date_fields(self):
         entry = {}
-        dt = RssSource._parse_date(entry)
+        dt = parse_date(None, "published", "updated", "created", entry=entry)
         # Falls back to now
         assert dt is not None
+
+
+# ---------------------------------------------------------------------------
+# BaseHTTPSource._ensure_client
+# ---------------------------------------------------------------------------
+
+
+class TestBaseHTTPSourceClient:
+    """Verify _ensure_client returns the same client and honours kwargs."""
+
+    def test_ensure_client_returns_same_instance(self):
+        src = RssSource("https://example.com/feed")
+        c1 = src._ensure_client()
+        c2 = src._ensure_client()
+        assert c1 is c2, "_ensure_client() should return the same client on repeated calls"
+
+    def test_client_kwargs_applied(self):
+        """Client kwargs passed via __init__ are forwarded to httpx.AsyncClient."""
+
+        class _TestSource(BaseHTTPSource):
+            @property
+            def name(self) -> str:
+                return "test"
+
+            async def fetch(self):
+                return []
+
+        src = _TestSource(timeout=10, headers={"X-Custom": "val"}, follow_redirects=True)
+        client = src._ensure_client()
+        assert client.headers.get("X-Custom") == "val"
+        assert client.timeout.connect == 10
+        # follow_redirects is set at client level
+        assert client.follow_redirects is True
+
+    async def test_close_resets_client(self):
+        src = RssSource("https://example.com/feed")
+        src._ensure_client()
+        assert src._client is not None
+        await src.close()
+        assert src._client is None
 
 
 # ---------------------------------------------------------------------------
@@ -352,3 +395,111 @@ class TestRestSource:
         assert len(items) == 1
         # Verify the request was made (respx would fail if route not matched)
         assert route.called
+
+
+# ---------------------------------------------------------------------------
+# _request_with_retry (BaseHTTPSource)
+# ---------------------------------------------------------------------------
+
+
+class _DummySource(BaseHTTPSource):
+    """Minimal concrete subclass for testing retry logic."""
+
+    @property
+    def name(self) -> str:
+        return "dummy"
+
+    async def fetch(self) -> list[InfoItem]:
+        return []
+
+
+class TestRequestWithRetry:
+    @respx.mock
+    @patch("messageinfra.sources.base.asyncio.sleep", return_value=None)
+    async def test_retry_on_429(self, mock_sleep):
+        """429 on first attempt, 200 on retry -> success."""
+        route = respx.get("https://api.test/limited").mock(
+            side_effect=[
+                httpx.Response(429, headers={"Retry-After": "1"}),
+                httpx.Response(200, json={"ok": True}),
+            ]
+        )
+        src = _DummySource()
+        resp = await src._request_with_retry("GET", "https://api.test/limited")
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True}
+        assert route.call_count == 2
+        mock_sleep.assert_called_once()
+
+    @respx.mock
+    @patch("messageinfra.sources.base.asyncio.sleep", return_value=None)
+    async def test_retry_on_500(self, mock_sleep):
+        """500 on first attempt, 200 on retry -> success."""
+        route = respx.get("https://api.test/error").mock(
+            side_effect=[
+                httpx.Response(500, text="Internal Server Error"),
+                httpx.Response(200, json={"ok": True}),
+            ]
+        )
+        src = _DummySource()
+        resp = await src._request_with_retry("GET", "https://api.test/error")
+        assert resp.status_code == 200
+        assert route.call_count == 2
+        mock_sleep.assert_called_once()
+
+    @respx.mock
+    @patch("messageinfra.sources.base.asyncio.sleep", return_value=None)
+    async def test_no_retry_on_success(self, mock_sleep):
+        """200 on first attempt -> no retry at all."""
+        route = respx.get("https://api.test/ok").mock(
+            return_value=httpx.Response(200, json={"ok": True})
+        )
+        src = _DummySource()
+        resp = await src._request_with_retry("GET", "https://api.test/ok")
+        assert resp.status_code == 200
+        assert route.call_count == 1
+        mock_sleep.assert_not_called()
+
+    @respx.mock
+    @patch("messageinfra.sources.base.asyncio.sleep", return_value=None)
+    async def test_max_retries_exceeded(self, mock_sleep):
+        """Always 500 -> raises HTTPStatusError after exhausting retries."""
+        respx.get("https://api.test/down").mock(
+            return_value=httpx.Response(500, text="Server Error")
+        )
+        src = _DummySource()
+        with pytest.raises(httpx.HTTPStatusError):
+            await src._request_with_retry(
+                "GET", "https://api.test/down", max_retries=2
+            )
+
+    @respx.mock
+    @patch("messageinfra.sources.base.asyncio.sleep", return_value=None)
+    async def test_retry_after_header_capped_at_5(self, mock_sleep):
+        """Retry-After value above 5 is capped to 5 seconds."""
+        respx.get("https://api.test/slow").mock(
+            side_effect=[
+                httpx.Response(429, headers={"Retry-After": "60"}),
+                httpx.Response(200, json={"ok": True}),
+            ]
+        )
+        src = _DummySource()
+        resp = await src._request_with_retry("GET", "https://api.test/slow")
+        assert resp.status_code == 200
+        # sleep should have been called with min(60, 5) = 5
+        mock_sleep.assert_called_once_with(5)
+
+    @respx.mock
+    @patch("messageinfra.sources.base.asyncio.sleep", return_value=None)
+    async def test_retry_on_connection_error(self, mock_sleep):
+        """Connection error on first attempt, success on retry."""
+        route = respx.get("https://api.test/flaky").mock(
+            side_effect=[
+                httpx.ConnectError("connection refused"),
+                httpx.Response(200, json={"ok": True}),
+            ]
+        )
+        src = _DummySource()
+        resp = await src._request_with_retry("GET", "https://api.test/flaky")
+        assert resp.status_code == 200
+        assert route.call_count == 2

@@ -7,13 +7,13 @@ from datetime import datetime, timezone
 import httpx
 
 from ..models import InfoItem
-from .base import Source, SourceError
+from .base import BaseHTTPSource, SourceError
 
 SERPER_SEARCH_URL = "https://google.serper.dev/search"
 SERPER_NEWS_URL = "https://google.serper.dev/news"
 
 
-class SerperSource(Source):
+class SerperSource(BaseHTTPSource):
     """Fetch search or news results from the Serper (Google Search) API.
 
     Free tier: 2500 requests/month.  Requires an API key from serper.dev.
@@ -25,14 +25,15 @@ class SerperSource(Source):
         query: str,
         search_type: str = "search",
         num: int = 10,
+        timeout: int = 15,
     ) -> None:
         if search_type not in ("search", "news"):
             raise ValueError(f"search_type must be 'search' or 'news', got {search_type!r}")
+        super().__init__(timeout=timeout)
         self.api_key = api_key
         self.query = query
         self.search_type = search_type
         self.num = num
-        self._client: httpx.AsyncClient | None = None
 
     @property
     def name(self) -> str:
@@ -40,8 +41,7 @@ class SerperSource(Source):
 
     async def fetch(self) -> list[InfoItem]:
         try:
-            if self._client is None:
-                self._client = httpx.AsyncClient(timeout=15)
+            client = self._ensure_client()
 
             url = SERPER_NEWS_URL if self.search_type == "news" else SERPER_SEARCH_URL
             headers = {
@@ -55,7 +55,7 @@ class SerperSource(Source):
                 "hl": "en",
             }
 
-            resp = await self._client.post(url, headers=headers, json=payload)
+            resp = await client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data: dict = resp.json()
 
@@ -102,8 +102,3 @@ class SerperSource(Source):
                 )
             )
         return items
-
-    async def close(self) -> None:
-        if self._client:
-            await self._client.aclose()
-            self._client = None

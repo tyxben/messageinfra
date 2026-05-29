@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from typing import Any, Callable
 
 import httpx
 
 from ..models import InfoItem
-from .base import Source, SourceError
+from .base import BaseHTTPSource, SourceError
 
 
 # Default extractor: assumes JSON array of objects with "content" and optional fields
@@ -45,7 +44,7 @@ def default_extractor(data: Any, source_name: str) -> list[InfoItem]:
     return items
 
 
-class RestSource(Source):
+class RestSource(BaseHTTPSource):
     """Fetch items from a generic REST API."""
 
     def __init__(
@@ -58,7 +57,9 @@ class RestSource(Source):
         body: dict[str, Any] | None = None,
         extractor: Callable[[Any, str], list[InfoItem]] | None = None,
         max_items: int = 50,
+        timeout: int = 15,
     ) -> None:
+        super().__init__(timeout=timeout)
         self.url = url
         self._name = source_name or f"rest:{url}"
         self.method = method.upper()
@@ -74,22 +75,23 @@ class RestSource(Source):
 
     async def fetch(self) -> list[InfoItem]:
         try:
-            async with httpx.AsyncClient(timeout=15) as client:
-                if self.method == "GET":
-                    resp = await client.get(
-                        self.url, headers=self.headers, params=self.params
-                    )
-                elif self.method == "POST":
-                    resp = await client.post(
-                        self.url,
-                        headers=self.headers,
-                        params=self.params,
-                        json=self.body,
-                    )
-                else:
-                    raise SourceError(f"Unsupported method: {self.method}")
+            client = self._ensure_client()
 
-                resp.raise_for_status()
+            if self.method == "GET":
+                resp = await client.get(
+                    self.url, headers=self.headers, params=self.params
+                )
+            elif self.method == "POST":
+                resp = await client.post(
+                    self.url,
+                    headers=self.headers,
+                    params=self.params,
+                    json=self.body,
+                )
+            else:
+                raise SourceError(f"Unsupported method: {self.method}")
+
+            resp.raise_for_status()
         except httpx.HTTPError as e:
             raise SourceError(f"REST request failed for {self.url}: {e}") from e
 

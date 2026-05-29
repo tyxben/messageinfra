@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
 
 import httpx
 
 from ..models import InfoItem
-from .base import Source, SourceError
+from .base import BaseHTTPSource, SourceError
 
 DDG_HTML_URL = "https://html.duckduckgo.com/html/"
 
 
-class DuckDuckGoSource(Source):
+class DuckDuckGoSource(BaseHTTPSource):
     """Search the web via DuckDuckGo (free, no key).
 
     Uses the HTML endpoint to extract search results.
@@ -23,7 +22,12 @@ class DuckDuckGoSource(Source):
         self,
         query: str,
         max_results: int = 10,
+        timeout: int = 15,
     ) -> None:
+        super().__init__(
+            timeout=timeout,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; messageinfra/0.1)"},
+        )
         self.query = query
         self.max_results = max_results
 
@@ -33,15 +37,12 @@ class DuckDuckGoSource(Source):
 
     async def fetch(self) -> list[InfoItem]:
         try:
-            async with httpx.AsyncClient(
-                timeout=15,
-                headers={"User-Agent": "Mozilla/5.0 (compatible; messageinfra/0.1)"},
-            ) as client:
-                resp = await client.post(
-                    DDG_HTML_URL,
-                    data={"q": self.query, "b": ""},
-                )
-                resp.raise_for_status()
+            client = self._ensure_client()
+            resp = await client.post(
+                DDG_HTML_URL,
+                data={"q": self.query, "b": ""},
+            )
+            resp.raise_for_status()
         except httpx.HTTPError as e:
             raise SourceError(f"DuckDuckGo search failed for '{self.query}': {e}") from e
 

@@ -28,6 +28,7 @@ from .newsapi import NewsApiSource
 from .reddit import RedditSource
 from .rss import RssSource
 from .search import DuckDuckGoSource
+from .semanticscholar import SemanticScholarSource
 from .serper import SerperSource
 from .tavily import TavilySource
 
@@ -98,10 +99,12 @@ ALL_TOPICS = list(CURATED_FEEDS.keys())
 NATIVE_SOURCES: dict[str, list[dict]] = {
     "ai": [
         {"type": "arxiv", "kwargs": {"query": "cat:cs.AI OR cat:cs.CL", "max_items": 15}},
-        {"type": "lobsters", "kwargs": {"tag": "ai", "max_items": 20}},
-        {"type": "reddit", "kwargs": {"subreddit": "MachineLearning", "sort": "hot", "max_items": 20}},
+        {"type": "semanticscholar", "kwargs": {"query": "AI agents tool use", "max_items": 10}},
+        {"type": "semanticscholar", "kwargs": {"query": "large language model reasoning", "max_items": 10}},
+        {"type": "lobsters", "kwargs": {"tag": "ai", "max_items": 15}},
+        {"type": "reddit", "kwargs": {"subreddit": "MachineLearning", "sort": "hot", "max_items": 15}},
         {"type": "devto", "kwargs": {"tag": "ai", "max_items": 15}},
-        {"type": "github", "kwargs": {"language": "python", "max_items": 15}},
+        {"type": "github", "kwargs": {"language": "python", "max_items": 8}},
         {"type": "newsapi", "kwargs": {"query": "artificial intelligence"}, "key": "newsapi"},
         {"type": "tavily", "kwargs": {"query": "latest AI breakthroughs"}, "key": "tavily"},
         {"type": "serper", "kwargs": {"query": "AI agents LLM", "search_type": "news"}, "key": "serper"},
@@ -110,12 +113,12 @@ NATIVE_SOURCES: dict[str, list[dict]] = {
         {"type": "lobsters", "kwargs": {"feed": "hottest", "max_items": 20}},
         {"type": "reddit", "kwargs": {"subreddit": "programming", "sort": "hot", "max_items": 20}},
         {"type": "devto", "kwargs": {"max_items": 15}},
-        {"type": "github", "kwargs": {"max_items": 15}},
+        {"type": "github", "kwargs": {"max_items": 8}},
         {"type": "serper", "kwargs": {"query": "technology news", "search_type": "news"}, "key": "serper"},
     ],
     "crypto": [
         {"type": "reddit", "kwargs": {"subreddit": "cryptocurrency", "sort": "hot", "max_items": 20}},
-        {"type": "alphavantage", "kwargs": {"topics": "blockchain"}, "key": "alphavantage"},
+        {"type": "alphavantage", "kwargs": {"topics": "blockchain", "max_items": 15}, "key": "alphavantage"},
     ],
     "finance": [
         {"type": "alphavantage", "kwargs": {"topics": "financial_markets,economy_fiscal"}, "key": "alphavantage"},
@@ -123,6 +126,7 @@ NATIVE_SOURCES: dict[str, list[dict]] = {
     ],
     "science": [
         {"type": "arxiv", "kwargs": {"query": "cat:cs.LG OR cat:cs.CV", "max_items": 15}},
+        {"type": "semanticscholar", "kwargs": {"query": "machine learning", "max_items": 10}},
         {"type": "reddit", "kwargs": {"subreddit": "science", "sort": "hot", "max_items": 15}},
     ],
     "opensource": [
@@ -141,7 +145,7 @@ class SourceRegistry:
     """
 
     rsshub_base: str = "https://rsshub.app"
-    max_items_per_source: int = 20
+    max_items_per_source: int = 15
     custom_feeds: dict[str, list[dict[str, str]]] = field(default_factory=dict)
     source_keys: dict[str, str] = field(default_factory=dict)
 
@@ -179,6 +183,7 @@ class SourceRegistry:
             "tavily": TavilySource,
             "serper": SerperSource,
             "alphavantage": AlphaVantageSource,
+            "semanticscholar": SemanticScholarSource,
         }
         cls = builders.get(source_type)
         if cls is None:
@@ -306,8 +311,8 @@ class SourceRegistry:
             try:
                 items = await src.fetch()
                 return items
-            except Exception:
-                logger.warning("Failed to fetch from %s", src.name, exc_info=True)
+            except Exception as exc:
+                logger.warning("Failed to fetch from %s: %s", src.name, exc)
                 return []
             finally:
                 await src.close()

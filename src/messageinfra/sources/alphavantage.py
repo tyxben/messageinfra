@@ -7,12 +7,12 @@ from datetime import datetime, timezone
 import httpx
 
 from ..models import InfoItem
-from .base import Source, SourceError
+from .base import BaseHTTPSource, SourceError
 
 ALPHAVANTAGE_API = "https://www.alphavantage.co/query"
 
 
-class AlphaVantageSource(Source):
+class AlphaVantageSource(BaseHTTPSource):
     """Fetch financial news sentiment from the Alpha Vantage API."""
 
     def __init__(
@@ -21,12 +21,13 @@ class AlphaVantageSource(Source):
         topics: str = "technology",
         tickers: str = "",
         max_items: int = 25,
+        timeout: int = 15,
     ) -> None:
+        super().__init__(timeout=timeout)
         self.api_key = api_key
         self.topics = topics
         self.tickers = tickers
         self.max_items = max_items
-        self._client: httpx.AsyncClient | None = None
 
     @property
     def name(self) -> str:
@@ -45,10 +46,9 @@ class AlphaVantageSource(Source):
 
     async def fetch(self) -> list[InfoItem]:
         try:
-            if self._client is None:
-                self._client = httpx.AsyncClient(timeout=15)
+            client = self._ensure_client()
 
-            resp = await self._client.get(self._build_url())
+            resp = await client.get(self._build_url())
             resp.raise_for_status()
             data: dict = resp.json()
 
@@ -101,8 +101,3 @@ class AlphaVantageSource(Source):
 
         except httpx.HTTPError as e:
             raise SourceError(f"Alpha Vantage API failed: {e}") from e
-
-    async def close(self) -> None:
-        if self._client:
-            await self._client.aclose()
-            self._client = None

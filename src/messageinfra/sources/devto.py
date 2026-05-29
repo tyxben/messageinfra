@@ -7,12 +7,13 @@ from datetime import datetime, timezone
 import httpx
 
 from ..models import InfoItem
-from .base import Source, SourceError
+from .base import BaseHTTPSource, SourceError
+from ._dateutil import parse_date
 
 DEVTO_API = "https://dev.to/api/articles"
 
 
-class DevToSource(Source):
+class DevToSource(BaseHTTPSource):
     """Fetch articles from the DEV.to API (free, no key)."""
 
     def __init__(
@@ -21,12 +22,13 @@ class DevToSource(Source):
         top: int = 7,
         state: str = "",
         max_items: int = 25,
+        timeout: int = 15,
     ) -> None:
+        super().__init__(timeout=timeout)
         self.tag = tag
         self.top = top
         self.state = state
         self.max_items = max_items
-        self._client: httpx.AsyncClient | None = None
 
     @property
     def name(self) -> str:
@@ -50,10 +52,9 @@ class DevToSource(Source):
 
     async def fetch(self) -> list[InfoItem]:
         try:
-            if self._client is None:
-                self._client = httpx.AsyncClient(timeout=15)
+            client = self._ensure_client()
 
-            resp = await self._client.get(self._build_url())
+            resp = await client.get(self._build_url())
             resp.raise_for_status()
             articles: list[dict] = resp.json()
 
@@ -62,12 +63,8 @@ class DevToSource(Source):
                 title = article.get("title", "")
                 description = article.get("description", "")
                 url = article.get("url", "")
-                published_at = article.get("published_at", "")
 
-                if published_at:
-                    ts = datetime.fromisoformat(published_at.replace("Z", "+00:00"))
-                else:
-                    ts = datetime.now(timezone.utc)
+                ts = parse_date(article.get("published_at"))
 
                 user = article.get("user") or {}
 
@@ -92,8 +89,3 @@ class DevToSource(Source):
 
         except httpx.HTTPError as e:
             raise SourceError(f"DEV.to API failed: {e}") from e
-
-    async def close(self) -> None:
-        if self._client:
-            await self._client.aclose()
-            self._client = None

@@ -7,12 +7,12 @@ from datetime import datetime, timezone
 import httpx
 
 from ..models import InfoItem
-from .base import Source, SourceError
+from .base import BaseHTTPSource, SourceError
 
 TAVILY_API = "https://api.tavily.com/search"
 
 
-class TavilySource(Source):
+class TavilySource(BaseHTTPSource):
     """Fetch search results from the Tavily API."""
 
     def __init__(
@@ -22,13 +22,14 @@ class TavilySource(Source):
         search_depth: str = "basic",
         max_results: int = 10,
         include_answer: bool = True,
+        timeout: int = 15,
     ) -> None:
+        super().__init__(timeout=timeout)
         self.api_key = api_key
         self.query = query
         self.search_depth = search_depth
         self.max_results = max_results
         self.include_answer = include_answer
-        self._client: httpx.AsyncClient | None = None
 
     @property
     def name(self) -> str:
@@ -36,10 +37,9 @@ class TavilySource(Source):
 
     async def fetch(self) -> list[InfoItem]:
         try:
-            if self._client is None:
-                self._client = httpx.AsyncClient(timeout=15)
+            client = self._ensure_client()
 
-            resp = await self._client.post(
+            resp = await client.post(
                 TAVILY_API,
                 json={
                     "api_key": self.api_key,
@@ -97,8 +97,3 @@ class TavilySource(Source):
 
         except httpx.HTTPError as e:
             raise SourceError(f"Tavily API failed: {e}") from e
-
-    async def close(self) -> None:
-        if self._client:
-            await self._client.aclose()
-            self._client = None

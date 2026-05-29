@@ -7,7 +7,8 @@ from datetime import datetime, timedelta, timezone
 import httpx
 
 from ..models import InfoItem
-from .base import Source, SourceError
+from .base import BaseHTTPSource, SourceError
+from ._dateutil import parse_date
 
 GH_API = "https://api.github.com"
 GH_HEADERS = {
@@ -34,7 +35,7 @@ EVENT_ACTIONS = {
 }
 
 
-class GitHubSource(Source):
+class GitHubSource(BaseHTTPSource):
     """Fetch trending repos or public events from GitHub API (free, no key)."""
 
     def __init__(
@@ -42,11 +43,12 @@ class GitHubSource(Source):
         mode: str = "trending",
         language: str = "",
         max_items: int = 30,
+        timeout: int = 15,
     ) -> None:
+        super().__init__(timeout=timeout, headers=GH_HEADERS)
         self.mode = mode
         self.language = language
         self.max_items = max_items
-        self._client: httpx.AsyncClient | None = None
 
     @property
     def name(self) -> str:
@@ -54,8 +56,7 @@ class GitHubSource(Source):
 
     async def fetch(self) -> list[InfoItem]:
         try:
-            if self._client is None:
-                self._client = httpx.AsyncClient(timeout=15, headers=GH_HEADERS)
+            self._ensure_client()
 
             if self.mode == "trending":
                 return await self._fetch_trending()
@@ -96,16 +97,10 @@ class GitHubSource(Source):
             html_url = repo.get("html_url", "")
             owner = repo.get("owner", {}).get("login", "")
             open_issues = repo.get("open_issues_count", 0)
-            created_at = repo.get("created_at", "")
 
             content = f"{description}\n\nLanguage: {lang}, Stars: {stars}, Forks: {forks}"
 
-            ts = datetime.now(timezone.utc)
-            if created_at:
-                try:
-                    ts = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
-                except ValueError:
-                    pass
+            ts = parse_date(repo.get("created_at"))
 
             items.append(
                 InfoItem(
@@ -145,16 +140,10 @@ class GitHubSource(Source):
             repo_url = f"https://github.com/{repo_name}"
             action = EVENT_ACTIONS.get(event_type, event_type)
             payload = event.get("payload", {})
-            created_at = event.get("created_at", "")
 
             content = self._event_content(event_type, payload, actor, repo_name)
 
-            ts = datetime.now(timezone.utc)
-            if created_at:
-                try:
-                    ts = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
-                except ValueError:
-                    pass
+            ts = parse_date(event.get("created_at"))
 
             items.append(
                 InfoItem(
@@ -202,8 +191,3 @@ class GitHubSource(Source):
             return f"{actor} made {repo} public"
         else:
             return f"{actor} performed {event_type} on {repo}"
-
-    async def close(self) -> None:
-        if self._client:
-            await self._client.aclose()
-            self._client = None

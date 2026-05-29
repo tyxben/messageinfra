@@ -4,17 +4,16 @@ from __future__ import annotations
 
 import html as html_mod
 import re
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 
 import feedparser
 import httpx
 
 from ..models import InfoItem
-from .base import Source, SourceError
+from .base import BaseHTTPSource, SourceError
+from ._dateutil import parse_date
 
 
-class RssSource(Source):
+class RssSource(BaseHTTPSource):
     """Fetch items from RSS/Atom feeds."""
 
     def __init__(
@@ -22,12 +21,12 @@ class RssSource(Source):
         url: str,
         source_name: str | None = None,
         max_items: int = 50,
+        timeout: int = 15,
     ) -> None:
+        super().__init__(timeout=timeout, follow_redirects=True)
         self.url = url
         self._name = source_name or f"rss:{url}"
         self.max_items = max_items
-        self._client: httpx.AsyncClient | None = None
-        self._follow_redirects = True
 
     @property
     def name(self) -> str:
@@ -35,9 +34,8 @@ class RssSource(Source):
 
     async def fetch(self) -> list[InfoItem]:
         try:
-            if self._client is None:
-                self._client = httpx.AsyncClient(timeout=15, follow_redirects=True)
-            resp = await self._client.get(self.url)
+            client = self._ensure_client()
+            resp = await client.get(self.url)
             resp.raise_for_status()
         except httpx.HTTPError as e:
             raise SourceError(f"Failed to fetch RSS feed {self.url}: {e}") from e
@@ -56,7 +54,7 @@ class RssSource(Source):
             content_clean = html_mod.unescape(content_clean)
             content_clean = re.sub(r"\s+", " ", content_clean).strip()
 
-            ts = self._parse_date(entry)
+            ts = parse_date(None, "published", "updated", "created", entry=entry)
 
             items.append(
                 InfoItem(
@@ -73,24 +71,3 @@ class RssSource(Source):
             )
 
         return items
-
-    async def close(self) -> None:
-        if self._client:
-            await self._client.aclose()
-            self._client = None
-
-    @staticmethod
-    def _parse_date(entry: dict) -> datetime:
-        for field in ("published", "updated", "created"):
-            raw = entry.get(field)
-            if raw:
-                try:
-                    return parsedate_to_datetime(raw).astimezone(timezone.utc)
-                except (ValueError, TypeError):
-                    pass
-                try:
-                    dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-                    return dt.astimezone(timezone.utc)
-                except (ValueError, TypeError):
-                    pass
-        return datetime.now(timezone.utc)

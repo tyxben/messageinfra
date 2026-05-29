@@ -112,7 +112,8 @@ class TestByTopics:
         reg = SourceRegistry(max_items_per_source=15)
         sources = reg.by_topics(["ai"])
         for s in sources:
-            assert s.max_items == 15
+            # Sources may have explicit lower limits (e.g. github=8)
+            assert s.max_items <= 15
 
     def test_source_names_from_curated_feeds(self):
         reg = SourceRegistry()

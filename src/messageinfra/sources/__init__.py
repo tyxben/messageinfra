@@ -2,7 +2,7 @@
 
 from .alphavantage import AlphaVantageSource
 from .arxiv import ArxivSource
-from .base import Source, SourceError
+from .base import BaseHTTPSource, Source, SourceError
 from .devto import DevToSource
 from .github import GitHubSource
 from .hackernews import HackerNewsSource
@@ -13,11 +13,13 @@ from .registry import SourceRegistry
 from .rest import RestSource
 from .rss import RssSource
 from .search import DuckDuckGoSource
+from .semanticscholar import SemanticScholarSource
 from .serper import SerperSource
 from .tavily import TavilySource
 
 __all__ = [
     "AlphaVantageSource",
+    "BaseHTTPSource",
     "ArxivSource",
     "DevToSource",
     "DuckDuckGoSource",
@@ -28,6 +30,7 @@ __all__ = [
     "RedditSource",
     "RestSource",
     "RssSource",
+    "SemanticScholarSource",
     "SerperSource",
     "Source",
     "SourceError",

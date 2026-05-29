@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-
 import httpx
 
 from ..models import InfoItem
-from .base import Source, SourceError
+from .base import BaseHTTPSource, SourceError
+from ._dateutil import parse_date
 
 NEWSAPI_EVERYTHING = "https://newsapi.org/v2/everything"
 NEWSAPI_HEADLINES = "https://newsapi.org/v2/top-headlines"
 
 
-class NewsApiSource(Source):
+class NewsApiSource(BaseHTTPSource):
     """Fetch articles from NewsAPI (newsapi.org)."""
 
     def __init__(
@@ -23,13 +22,14 @@ class NewsApiSource(Source):
         category: str = "",
         country: str = "us",
         max_items: int = 25,
+        timeout: int = 15,
     ) -> None:
+        super().__init__(timeout=timeout)
         self.api_key = api_key
         self.query = query
         self.category = category
         self.country = country
         self.max_items = max_items
-        self._client: httpx.AsyncClient | None = None
 
     @property
     def name(self) -> str:
@@ -56,10 +56,9 @@ class NewsApiSource(Source):
 
     async def fetch(self) -> list[InfoItem]:
         try:
-            if self._client is None:
-                self._client = httpx.AsyncClient(timeout=15)
+            client = self._ensure_client()
 
-            resp = await self._client.get(self._build_url())
+            resp = await client.get(self._build_url())
             resp.raise_for_status()
             data: dict = resp.json()
 
@@ -72,12 +71,8 @@ class NewsApiSource(Source):
                 title = article.get("title", "")
                 description = article.get("description") or article.get("content") or ""
                 url = article.get("url", "")
-                published_at = article.get("publishedAt", "")
 
-                if published_at:
-                    ts = datetime.fromisoformat(published_at.replace("Z", "+00:00"))
-                else:
-                    ts = datetime.now(timezone.utc)
+                ts = parse_date(article.get("publishedAt"))
 
                 news_source = article.get("source") or {}
                 author = article.get("author") or ""
@@ -99,8 +94,3 @@ class NewsApiSource(Source):
 
         except httpx.HTTPError as e:
             raise SourceError(f"NewsAPI request failed: {e}") from e
-
-    async def close(self) -> None:
-        if self._client:
-            await self._client.aclose()
-            self._client = None
