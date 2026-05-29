@@ -16,6 +16,7 @@ from messageinfra.models import (
     FilterOutput,
     InfoItem,
     IntegrateOutput,
+    PersonalizeOutput,
     ProcessRequest,
     ProcessResponse,
     SummarizeOutput,
@@ -32,6 +33,7 @@ from .conftest import (
     make_filter_output,
     make_integrate_output,
     make_item,
+    make_personalize_output,
 )
 
 
@@ -545,3 +547,150 @@ class TestPrefilterIntegration:
         assert resp.stats.total == 0
         assert resp.results == []
         assert resp.status == "completed"
+
+
+# ---------------------------------------------------------------------------
+# Pipeline.process — feedback few-shot threading into the personalizer
+# ---------------------------------------------------------------------------
+
+
+def _goal_capturing_runtime(captured: dict) -> AsyncMock:
+    """Build a runtime that succeeds for every stage and records the goal text
+    passed to the personalizer (response_format=PersonalizeOutput).
+
+    *captured* is populated with ``captured["personalize_goals"]`` — a list of
+    every goal string the personalizer stage received.
+    """
+    captured.setdefault("personalize_goals", [])
+
+    runtime = AsyncMock()
+    runtime.budget_remaining_usd = None
+    runtime.budget_used_usd = 0.0
+    runtime.tokens_remaining = None
+    runtime.tokens_used = 0
+
+    def _n_from_goal(goal: str) -> int:
+        import re
+        m = re.search(r"following (\d+) (?:processed )?information items", goal)
+        if m:
+            return int(m.group(1))
+        m = re.search(r"(\d+) processed information items", goal)
+        return int(m.group(1)) if m else 1
+
+    async def _dispatch(*args, **kwargs):
+        from messageinfra.models import (
+            SummarizeOutput as _SO,
+            SummarizeItemOutput,
+            CredibilityAssessOutput as _CAO,
+            CredibilityItemOutput,
+            CredibilityOutput,
+            ClassifyItemOutput,
+            BriefingOverview,
+        )
+        fmt = kwargs.get("response_format")
+        goal = args[0] if args else kwargs.get("goal", "")
+        n = _n_from_goal(str(goal))
+
+        if fmt is FilterOutput:
+            return FakeRunResult(parsed=make_filter_output(n, passed=True, score=0.8))
+        if fmt is ClassifyOutput:
+            return FakeRunResult(parsed=ClassifyOutput(items=[
+                ClassifyItemOutput(index=i, topics=["ai"], urgency="medium",
+                                   info_type="news", confidence=0.9)
+                for i in range(n)
+            ]))
+        if fmt is SummarizeOutput:
+            return FakeRunResult(parsed=_SO(items=[
+                SummarizeItemOutput(index=i, entities=[], sentiment="neutral",
+                                    intent="inform", summary_short="s", summary_long="l")
+                for i in range(n)
+            ]))
+        if fmt is CredibilityAssessOutput:
+            return FakeRunResult(parsed=_CAO(items=[
+                CredibilityItemOutput(index=i, credibility=CredibilityOutput())
+                for i in range(n)
+            ]))
+        if fmt is IntegrateOutput:
+            return FakeRunResult(parsed=make_integrate_output(n))
+        if fmt is PersonalizeOutput:
+            captured["personalize_goals"].append(str(goal))
+            return FakeRunResult(parsed=make_personalize_output(n))
+        if fmt is BriefingOverview:
+            return FakeRunResult(parsed=BriefingOverview(executive_summary="merged"))
+        raise ValueError(f"unexpected: {fmt}")
+
+    runtime.run = AsyncMock(side_effect=_dispatch)
+    add_batch_mock(runtime, _dispatch)
+    return runtime
+
+
+class TestFeedbackThreading:
+    async def test_feedback_block_reaches_personalizer_goal(self):
+        """feedback_examples flow into _personalize and appear in the goal text."""
+        captured: dict = {}
+        runtime = _goal_capturing_runtime(captured)
+        p = _pipeline_with_mock(runtime)
+        p._profile = UserProfile(name="Ty", role="dev")
+
+        feedback = [
+            {"useful": True, "title": "Great agent paper", "comment": "loved it"},
+            {"useful": False, "title": "Spammy crypto post", "comment": ""},
+        ]
+        items = [make_item(content="some AI agent breakthrough")]
+        resp = await p.process(
+            ProcessRequest(items=items, skip_prefilter=True),
+            feedback_examples=feedback,
+        )
+
+        assert resp.status == "completed"
+        assert captured["personalize_goals"], "personalizer was not invoked"
+        goal = captured["personalize_goals"][0]
+        # The 历史反馈 calibration block is present.
+        assert "## 历史反馈" in goal
+        assert "[有用] Great agent paper" in goal
+        assert "loved it" in goal
+        assert "[无用] Spammy crypto post" in goal
+
+    async def test_no_feedback_omits_block(self):
+        """With no feedback, the personalizer goal has no 历史反馈 block."""
+        captured: dict = {}
+        runtime = _goal_capturing_runtime(captured)
+        p = _pipeline_with_mock(runtime)
+        p._profile = UserProfile(name="Ty", role="dev")
+
+        items = [make_item(content="some AI agent breakthrough")]
+        resp = await p.process(
+            ProcessRequest(items=items, skip_prefilter=True),
+            feedback_examples=None,
+        )
+
+        assert resp.status == "completed"
+        assert captured["personalize_goals"], "personalizer was not invoked"
+        assert "## 历史反馈" not in captured["personalize_goals"][0]
+
+    async def test_build_feedback_block_caps_at_twelve(self):
+        """_build_feedback_block includes at most 12 entries and escapes titles as data."""
+        feedback = [
+            {"useful": i % 2 == 0, "title": f"Item {i}", "comment": ""}
+            for i in range(20)
+        ]
+        block = Pipeline._build_feedback_block(feedback)
+        assert block.startswith("## 历史反馈")
+        # 12 entries max (one bullet line each).
+        assert block.count("\n- ") == 12
+
+    async def test_build_feedback_block_empty(self):
+        assert Pipeline._build_feedback_block(None) == ""
+        assert Pipeline._build_feedback_block([]) == ""
+
+    async def test_feedback_default_none_still_works(self):
+        """process() without the feedback_examples kwarg works (back-compat)."""
+        captured: dict = {}
+        runtime = _goal_capturing_runtime(captured)
+        p = _pipeline_with_mock(runtime)
+        p._profile = UserProfile(name="Ty", role="dev")
+
+        items = [make_item(content="AI agent news")]
+        resp = await p.process(ProcessRequest(items=items, skip_prefilter=True))
+        assert resp.status == "completed"
+        assert "## 历史反馈" not in captured["personalize_goals"][0]

@@ -23,7 +23,7 @@ from starlette.responses import JSONResponse as StarletteJSONResponse
 from .scheduler import Scheduler
 
 from .config import Config
-from .models import ProcessRequest, ProcessResponse, TrendReport
+from .models import FeedbackRequest, ProcessRequest, ProcessResponse, TrendReport
 from .pipeline import AsyncTaskManager, Pipeline
 from .storage import Storage
 from .trend import TrendAnalyzer
@@ -250,8 +250,14 @@ async def process_sync(body: ProcessRequest, request: Request) -> ProcessRespons
             detail=f"Too many items ({len(body.items)}), max is {MAX_REQUEST_ITEMS}",
         )
     pipeline = get_pipeline()
+    # Best-effort feedback few-shot — never block processing on a fetch error.
     try:
-        return await pipeline.process(body)
+        feedback_examples = await get_storage().recent_feedback(limit=12)
+    except Exception:
+        logger.warning("Failed to load feedback examples (non-fatal)")
+        feedback_examples = []
+    try:
+        return await pipeline.process(body, feedback_examples=feedback_examples)
     except Exception as e:
         logger.exception("Processing failed")
         raise HTTPException(status_code=500, detail="Internal processing error") from e
@@ -427,6 +433,35 @@ async def get_briefing() -> dict:
         return {"available": False, "message": "简报数据异常"}
 
 
+@app.get("/api/v1/sources", dependencies=[Depends(_check_auth)])
+async def get_sources() -> dict:
+    """Get the latest per-source health metadata from the scheduler.
+
+    Mirrors the briefing memory-read pattern: reads the ``source_health``
+    JSON blob written by the scheduler each fetch cycle.  Returns an empty
+    list when no data has been recorded yet.
+    """
+    storage = get_storage()
+    raw = await storage.memory_get("source_health")
+    if not raw:
+        return {"sources": [], "generated_at": None}
+    import json
+    try:
+        sources = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return {"sources": [], "generated_at": None}
+    if not isinstance(sources, list):
+        return {"sources": [], "generated_at": None}
+    # Use the most recent per-source fetch timestamp as the report time.
+    generated_at = None
+    for s in sources:
+        if isinstance(s, dict):
+            ts = s.get("fetched_at")
+            if ts and (generated_at is None or ts > generated_at):
+                generated_at = ts
+    return {"sources": sources, "generated_at": generated_at}
+
+
 @app.get("/api/v1/daily-digest", dependencies=[Depends(_check_auth)])
 async def get_daily_digest(date: str | None = None) -> dict:
     """Get the daily digest for a specific date (default: today, local time)."""
@@ -457,6 +492,19 @@ async def search_items(
     storage = get_storage()
     items = await storage.search_items(q.strip(), limit=limit, source=source)
     return {"query": q, "total": len(items), "items": items}
+
+
+@app.post("/api/v1/feedback", dependencies=[Depends(_check_auth)])
+async def submit_feedback(body: FeedbackRequest) -> dict:
+    """Record user feedback (useful / not useful) on a stored item.
+
+    No rate limiting — feedback is a lightweight, idempotent upsert.
+    """
+    item_id = body.item_id.strip()
+    if not item_id:
+        raise HTTPException(status_code=400, detail="item_id must be non-empty")
+    await get_storage().mark_feedback(item_id, body.useful, body.comment)
+    return {"status": "ok", "item_id": item_id}
 
 
 @app.post("/api/v1/fetch", dependencies=[Depends(_check_auth)])
@@ -666,6 +714,7 @@ async def get_trends(
             "high_urgency_count": report.high_urgency_count,
             "low_credibility_count": report.low_credibility_count,
             "source_breakdown": report.source_breakdown,
+            "urgency_breakdown": report.urgency_breakdown,
         }
     except Exception:
         logger.exception("Trend analysis failed")

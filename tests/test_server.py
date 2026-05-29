@@ -225,6 +225,63 @@ class TestProcessSyncEndpoint:
         assert resp.status_code == 411
         assert resp.json()["detail"] == "Chunked request bodies are not supported"
 
+    async def test_process_threads_feedback_examples(self, client):
+        """The sync process endpoint loads recent feedback and forwards it."""
+        import messageinfra.server as srv
+
+        feedback = [{"useful": True, "title": "T", "comment": ""}]
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.recent_feedback = AsyncMock(return_value=feedback)
+        srv._storage = mock_storage
+
+        captured: dict = {}
+        p = Pipeline(Config())
+
+        async def _capture_process(req, feedback_examples=None):
+            captured["feedback_examples"] = feedback_examples
+            return ProcessResponse(status="completed", results=[], stats=ProcessStats(total=0))
+
+        p.process = _capture_process
+        srv._pipeline = p
+
+        resp = await client.post(
+            "/api/v1/process",
+            json={"items": [{"source": "test", "content": "hi"}]},
+        )
+        assert resp.status_code == 200
+        mock_storage.recent_feedback.assert_awaited_once_with(limit=12)
+        assert captured["feedback_examples"] == feedback
+
+    async def test_process_feedback_load_failure_is_non_fatal(self, client):
+        """If recent_feedback raises, processing proceeds with empty feedback."""
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.recent_feedback = AsyncMock(side_effect=RuntimeError("db down"))
+        srv._storage = mock_storage
+
+        captured: dict = {}
+        p = Pipeline(Config())
+
+        async def _capture_process(req, feedback_examples=None):
+            captured["feedback_examples"] = feedback_examples
+            return ProcessResponse(status="completed", results=[], stats=ProcessStats(total=0))
+
+        p.process = _capture_process
+        srv._pipeline = p
+
+        resp = await client.post(
+            "/api/v1/process",
+            json={"items": [{"source": "test", "content": "hi"}]},
+        )
+        assert resp.status_code == 200
+        assert captured["feedback_examples"] == []
+
     async def test_process_pipeline_error_returns_500(self, client):
         """When the pipeline raises an unhandled error, the endpoint returns 500."""
         import messageinfra.server as srv
@@ -985,6 +1042,32 @@ class TestTrendsEndpoint:
         assert data["low_credibility_count"] == 3
         assert data["source_breakdown"] == {"rss": 30, "twitter": 12}
 
+    async def test_trends_includes_urgency_breakdown(self, client):
+        """The live /trends response surfaces report.urgency_breakdown."""
+        import messageinfra.server as srv
+        from messageinfra.models import TrendReport
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        # Use a non-cached window so the live path runs.
+        mock_storage.memory_get = AsyncMock(return_value=None)
+        srv._storage = mock_storage
+
+        mock_trend = AsyncMock()
+        mock_trend.analyze_trends = AsyncMock(return_value=TrendReport(
+            period_hours=24,
+            total_items=9,
+            urgency_breakdown={"high": 4, "medium": 3, "low": 2},
+        ))
+        mock_trend.detect_emerging_topics = AsyncMock(return_value=[])
+        srv._trend = mock_trend
+
+        resp = await client.get("/api/v1/trends", params={"hours": 24})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["urgency_breakdown"] == {"high": 4, "medium": 3, "low": 2}
+
     async def test_trends_failure_returns_500(self, client):
         """When trend analysis raises, endpoint returns 500."""
         import messageinfra.server as srv
@@ -1293,6 +1376,210 @@ class TestArchiveEndpoint:
         resp = await client.post("/api/v1/archive")
         assert resp.status_code == 429
         assert resp.json()["detail"] == "Rate limit exceeded"
+
+
+class TestFeedbackEndpoint:
+    """Tests for POST /api/v1/feedback."""
+
+    async def test_feedback_success_calls_mark_feedback(self, client):
+        """A valid feedback body calls storage.mark_feedback and returns ok."""
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.mark_feedback = AsyncMock()
+        srv._storage = mock_storage
+
+        resp = await client.post(
+            "/api/v1/feedback",
+            json={"item_id": "item-123", "useful": True, "comment": "great"},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "ok"
+        assert data["item_id"] == "item-123"
+        mock_storage.mark_feedback.assert_awaited_once_with("item-123", True, "great")
+
+    async def test_feedback_comment_optional(self, client):
+        """comment defaults to empty string when omitted."""
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.mark_feedback = AsyncMock()
+        srv._storage = mock_storage
+
+        resp = await client.post(
+            "/api/v1/feedback",
+            json={"item_id": "item-9", "useful": False},
+        )
+        assert resp.status_code == 200
+        mock_storage.mark_feedback.assert_awaited_once_with("item-9", False, "")
+
+    async def test_feedback_persists_and_round_trips(self, client, tmp_path):
+        """Feedback written via the endpoint is visible through recent_feedback."""
+        import messageinfra.server as srv
+        from messageinfra.storage import Storage
+
+        store = Storage(str(tmp_path / "fb.db"))
+        await store.open()
+        srv._storage = store
+        try:
+            resp = await client.post(
+                "/api/v1/feedback",
+                json={"item_id": "abc", "useful": True, "comment": "useful note"},
+            )
+            assert resp.status_code == 200
+
+            fb = await store.recent_feedback(limit=12)
+            assert len(fb) == 1
+            assert fb[0]["item_id"] == "abc"
+            assert fb[0]["useful"] is True
+            assert fb[0]["comment"] == "useful note"
+        finally:
+            await store.close()
+
+    async def test_feedback_empty_item_id_returns_400(self, client):
+        """An empty (whitespace-only) item_id is rejected with 400."""
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.mark_feedback = AsyncMock()
+        srv._storage = mock_storage
+
+        resp = await client.post(
+            "/api/v1/feedback",
+            json={"item_id": "   ", "useful": True},
+        )
+        assert resp.status_code == 400
+        assert "item_id" in resp.json()["detail"]
+        mock_storage.mark_feedback.assert_not_awaited()
+
+    async def test_feedback_missing_fields_returns_422(self, client):
+        """Missing required fields are rejected by Pydantic validation."""
+        resp = await client.post("/api/v1/feedback", json={"useful": True})
+        assert resp.status_code == 422
+
+    async def test_feedback_auth_respected(self, client, monkeypatch):
+        """When a server key is configured, feedback requires the bearer token."""
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.mark_feedback = AsyncMock()
+        srv._storage = mock_storage
+
+        monkeypatch.setenv("MESSAGEINFRA_SERVER_KEY", "secret-key")
+
+        # No / wrong auth header -> 401
+        unauth = await client.post(
+            "/api/v1/feedback",
+            json={"item_id": "x", "useful": True},
+        )
+        assert unauth.status_code == 401
+        mock_storage.mark_feedback.assert_not_awaited()
+
+        # Correct bearer token -> 200
+        authed = await client.post(
+            "/api/v1/feedback",
+            json={"item_id": "x", "useful": True},
+            headers={"Authorization": "Bearer secret-key"},
+        )
+        assert authed.status_code == 200
+        mock_storage.mark_feedback.assert_awaited_once()
+
+
+class TestSourcesEndpoint:
+    """Tests for GET /api/v1/sources (per-source health)."""
+
+    async def test_sources_returns_persisted_health(self, client):
+        """The endpoint returns the source_health blob written by the scheduler."""
+        import json
+        import messageinfra.server as srv
+
+        health = [
+            {"source": "OpenAI Blog", "ok": True, "count": 5, "error": "",
+             "fetched_at": "2026-05-29T08:00:00+00:00"},
+            {"source": "Bad Feed", "ok": False, "count": 0, "error": "timeout",
+             "fetched_at": "2026-05-29T08:01:00+00:00"},
+        ]
+
+        async def fake_get(key):
+            if key == "source_health":
+                return json.dumps(health)
+            return None
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.memory_get = AsyncMock(side_effect=fake_get)
+        srv._storage = mock_storage
+
+        resp = await client.get("/api/v1/sources")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert len(data["sources"]) == 2
+        by_name = {s["source"]: s for s in data["sources"]}
+        assert by_name["OpenAI Blog"]["ok"] is True
+        assert by_name["OpenAI Blog"]["count"] == 5
+        assert by_name["Bad Feed"]["ok"] is False
+        assert by_name["Bad Feed"]["error"] == "timeout"
+        # generated_at is the most recent fetched_at across sources.
+        assert data["generated_at"] == "2026-05-29T08:01:00+00:00"
+
+    async def test_sources_empty_when_none_stored(self, client):
+        """No source_health key -> empty list and null generated_at."""
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.memory_get = AsyncMock(return_value=None)
+        srv._storage = mock_storage
+
+        resp = await client.get("/api/v1/sources")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["sources"] == []
+        assert data["generated_at"] is None
+
+    async def test_sources_malformed_json_returns_empty(self, client):
+        """Corrupt JSON in the source_health slot degrades to an empty list."""
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.memory_get = AsyncMock(return_value="not-json{{{")
+        srv._storage = mock_storage
+
+        resp = await client.get("/api/v1/sources")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["sources"] == []
+        assert data["generated_at"] is None
+
+    async def test_sources_non_list_payload_returns_empty(self, client):
+        """A JSON object (not a list) is treated as no data."""
+        import json
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.memory_get = AsyncMock(return_value=json.dumps({"oops": 1}))
+        srv._storage = mock_storage
+
+        resp = await client.get("/api/v1/sources")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["sources"] == []
+        assert data["generated_at"] is None
 
 
 class TestSchedulerStatusEndpoint:

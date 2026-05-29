@@ -136,7 +136,18 @@ class Scheduler:
 
         # 1. Fetch from all sources concurrently (RSS + native)
         sources = self._registry.by_topics(self._topics)
-        all_items = await SourceRegistry.fetch_concurrent(sources)
+        all_items, health_list = await SourceRegistry.fetch_with_health(sources)
+
+        # 1b. Persist per-source health BEFORE dedup mutates items, so the
+        # dashboard can surface which sources succeeded/failed and how many
+        # items each returned this cycle.
+        try:
+            import json
+            await self._storage.memory_set(
+                "source_health", json.dumps(health_list, ensure_ascii=False)
+            )
+        except Exception as exc:
+            logger.warning("Failed to persist source health: %s", exc)
 
         # 2. Cross-run dedup: skip items already in storage
         if all_items:
@@ -158,8 +169,13 @@ class Scheduler:
                 stats=ProcessStats(total=0),
             )
         else:
+            # Best-effort feedback few-shot — never block the cycle on a read error.
+            try:
+                fb = await self._storage.recent_feedback(limit=12)
+            except Exception:
+                fb = []
             request = ProcessRequest(items=all_items)
-            response = await self._pipeline.process(request)
+            response = await self._pipeline.process(request, feedback_examples=fb)
 
         # 4. Store results
         passed_items = [r for r in response.results if r.filter_result.passed]
@@ -188,6 +204,14 @@ class Scheduler:
                 logger.info("Saved briefing to storage")
             except Exception as exc:
                 logger.warning("Failed to save briefing: %s", exc)
+
+        # 5b. Maintain today's daily digest from the just-refreshed briefing.
+        # Idempotent via the date marker, so a manual POST /api/v1/fetch also
+        # keeps daily_digest current. Non-fatal.
+        try:
+            await self._check_and_run_daily_summary()
+        except Exception as exc:
+            logger.warning("Daily summary maintenance failed: %s", exc)
 
         # 6. Purge old items to enforce retention limit
         try:

@@ -306,19 +306,47 @@ class SourceRegistry:
 
         Returns all successfully fetched items. Failed sources are logged and skipped.
         """
+        items, _health = await SourceRegistry.fetch_with_health(sources)
+        return items
 
-        async def _fetch_one(src: Source) -> list[InfoItem]:
+    @staticmethod
+    async def fetch_with_health(
+        sources: list[Source],
+    ) -> tuple[list[InfoItem], list[dict]]:
+        """Fetch concurrently while capturing per-source health metadata.
+
+        Returns ``(items, health)`` where *items* is the flattened list of
+        successfully fetched items (identical to :meth:`fetch_concurrent`)
+        and *health* is a list of per-source dicts with keys ``source``,
+        ``ok``, ``count``, ``error``, and ``fetched_at`` (ISO-8601 UTC).
+        """
+        from datetime import datetime, timezone
+
+        async def _fetch_one(src: Source) -> tuple[list[InfoItem], dict]:
+            health = {
+                "source": src.name,
+                "ok": True,
+                "count": 0,
+                "error": "",
+                "fetched_at": datetime.now(timezone.utc).isoformat(),
+            }
             try:
                 items = await src.fetch()
-                return items
+                health["count"] = len(items)
+                return items, health
             except Exception as exc:
                 logger.warning("Failed to fetch from %s: %s", src.name, exc)
-                return []
+                health["ok"] = False
+                health["error"] = str(exc)
+                health["fetched_at"] = datetime.now(timezone.utc).isoformat()
+                return [], health
             finally:
                 await src.close()
 
         results = await asyncio.gather(*[_fetch_one(s) for s in sources])
         all_items: list[InfoItem] = []
-        for items in results:
+        health_list: list[dict] = []
+        for items, health in results:
             all_items.extend(items)
-        return all_items
+            health_list.append(health)
+        return all_items, health_list

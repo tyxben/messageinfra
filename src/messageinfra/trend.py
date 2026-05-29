@@ -82,11 +82,13 @@ class TrendAnalyzer:
         # Collect per-topic data
         topic_items: dict[str, list[dict[str, Any]]] = defaultdict(list)
         source_counts: Counter[str] = Counter()
+        urgency_counts: Counter[str] = Counter()
         high_urgency = 0
         low_credibility = 0
 
         for item in items:
             source_counts[item["source"]] += 1
+            urgency_counts[item["urgency"]] += 1
 
             if item["urgency"] == "high":
                 high_urgency += 1
@@ -144,6 +146,7 @@ class TrendAnalyzer:
             high_urgency_count=high_urgency,
             low_credibility_count=low_credibility,
             source_breakdown=dict(source_counts),
+            urgency_breakdown=dict(urgency_counts),
         )
 
     async def detect_emerging_topics(

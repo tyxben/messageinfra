@@ -412,3 +412,125 @@ class TestAddFeed:
         reg.add_feed("custom", "https://example.com/2", "Feed 2")
         sources = reg.by_topics(["custom"])
         assert len(sources) == 2
+
+
+# ---------------------------------------------------------------------------
+# SourceRegistry.fetch_with_health / fetch_concurrent
+# ---------------------------------------------------------------------------
+
+
+class _FakeSource(Source):
+    """Minimal Source for exercising the concurrent fetch helpers."""
+
+    def __init__(
+        self,
+        name: str,
+        items: list | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self._name = name
+        self._items = items if items is not None else []
+        self._error = error
+        self.fetched = False
+        self.closed = False
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    async def fetch(self):
+        self.fetched = True
+        if self._error is not None:
+            raise self._error
+        return self._items
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def _make_info_item(source: str, content: str):
+    from messageinfra.models import InfoItem
+
+    return InfoItem(source=source, content=content, title="t", url="https://x/1")
+
+
+class TestFetchWithHealth:
+    async def test_returns_items_and_health(self):
+        a = _FakeSource("alpha", items=[_make_info_item("alpha", "a1"), _make_info_item("alpha", "a2")])
+        b = _FakeSource("beta", items=[_make_info_item("beta", "b1")])
+
+        items, health = await SourceRegistry.fetch_with_health([a, b])
+
+        assert len(items) == 3
+        assert len(health) == 2
+        by_name = {h["source"]: h for h in health}
+        assert by_name["alpha"]["ok"] is True
+        assert by_name["alpha"]["count"] == 2
+        assert by_name["alpha"]["error"] == ""
+        assert by_name["beta"]["ok"] is True
+        assert by_name["beta"]["count"] == 1
+        # ISO-8601 UTC timestamp present
+        assert by_name["alpha"]["fetched_at"].endswith("+00:00")
+        # Sources were closed
+        assert a.closed is True
+        assert b.closed is True
+
+    async def test_one_failing_source_does_not_abort_others(self):
+        good = _FakeSource("good", items=[_make_info_item("good", "g1")])
+        bad = _FakeSource("bad", error=RuntimeError("network down"))
+        good2 = _FakeSource("good2", items=[_make_info_item("good2", "g2")])
+
+        items, health = await SourceRegistry.fetch_with_health([good, bad, good2])
+
+        # The two good sources still contribute their items.
+        assert len(items) == 2
+        contents = {it.content for it in items}
+        assert contents == {"g1", "g2"}
+
+        by_name = {h["source"]: h for h in health}
+        assert by_name["bad"]["ok"] is False
+        assert by_name["bad"]["count"] == 0
+        assert "network down" in by_name["bad"]["error"]
+        assert by_name["good"]["ok"] is True
+        assert by_name["good2"]["ok"] is True
+        # Failing source is still closed.
+        assert bad.closed is True
+
+    async def test_empty_source_list(self):
+        items, health = await SourceRegistry.fetch_with_health([])
+        assert items == []
+        assert health == []
+
+    async def test_all_sources_fail(self):
+        bad1 = _FakeSource("bad1", error=RuntimeError("a"))
+        bad2 = _FakeSource("bad2", error=TimeoutError("b"))
+
+        items, health = await SourceRegistry.fetch_with_health([bad1, bad2])
+
+        assert items == []
+        assert len(health) == 2
+        assert all(h["ok"] is False for h in health)
+
+
+class TestFetchConcurrentBackCompat:
+    async def test_returns_only_items(self):
+        """fetch_concurrent preserves its original list[InfoItem] return type."""
+        a = _FakeSource("a", items=[_make_info_item("a", "x")])
+        b = _FakeSource("b", items=[_make_info_item("b", "y"), _make_info_item("b", "z")])
+
+        result = await SourceRegistry.fetch_concurrent([a, b])
+
+        # A flat list of items — no health tuple leakage.
+        assert isinstance(result, list)
+        assert len(result) == 3
+        for it in result:
+            assert hasattr(it, "content")
+
+    async def test_failing_source_skipped(self):
+        good = _FakeSource("good", items=[_make_info_item("good", "g")])
+        bad = _FakeSource("bad", error=RuntimeError("boom"))
+
+        result = await SourceRegistry.fetch_concurrent([good, bad])
+
+        assert len(result) == 1
+        assert result[0].content == "g"

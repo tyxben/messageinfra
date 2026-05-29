@@ -157,6 +157,16 @@ class TestTrendModels:
         assert r.emerging == []
         assert r.high_urgency_count == 0
         assert r.source_breakdown == {}
+        # urgency_breakdown defaults to an empty dict.
+        assert r.urgency_breakdown == {}
+
+    def test_trend_report_urgency_breakdown_field(self):
+        r = TrendReport(
+            period_hours=168,
+            total_items=9,
+            urgency_breakdown={"high": 4, "medium": 3, "low": 2},
+        )
+        assert r.urgency_breakdown == {"high": 4, "medium": 3, "low": 2}
 
 
 # ---------------------------------------------------------------------------
@@ -498,6 +508,42 @@ class TestAnalyzeTrends:
             analyzer = TrendAnalyzer(store)
             report = await analyzer.analyze_trends(hours=168)
             assert report.low_credibility_count == 3
+
+    async def test_urgency_breakdown(self, tmp_db_path):
+        """analyze_trends populates urgency_breakdown with high/medium/low counts."""
+        now = datetime.now(timezone.utc)
+        async with Storage(tmp_db_path) as store:
+            for i in range(4):
+                await store.save_item(_make_processed_item(
+                    title=f"High {i}", content=f"high content {i}",
+                    urgency="high", processed_at=now - timedelta(hours=i),
+                ))
+            for i in range(3):
+                await store.save_item(_make_processed_item(
+                    title=f"Medium {i}", content=f"medium content {i}",
+                    urgency="medium", processed_at=now - timedelta(hours=i),
+                ))
+            for i in range(2):
+                await store.save_item(_make_processed_item(
+                    title=f"Low {i}", content=f"low content {i}",
+                    urgency="low", processed_at=now - timedelta(hours=i),
+                ))
+
+            analyzer = TrendAnalyzer(store)
+            report = await analyzer.analyze_trends(hours=168)
+
+            # The field exists on the report and carries the per-urgency tally.
+            assert report.urgency_breakdown == {"high": 4, "medium": 3, "low": 2}
+            # high count is consistent with the dedicated counter.
+            assert report.high_urgency_count == 4
+            assert sum(report.urgency_breakdown.values()) == report.total_items
+
+    async def test_urgency_breakdown_empty_when_no_items(self, tmp_db_path):
+        """An empty window yields an empty urgency_breakdown (default factory)."""
+        async with Storage(tmp_db_path) as store:
+            analyzer = TrendAnalyzer(store)
+            report = await analyzer.analyze_trends(hours=168)
+            assert report.urgency_breakdown == {}
 
     async def test_min_items_filter(self, tmp_db_path):
         """Topics below min_items should not appear in top_topics."""

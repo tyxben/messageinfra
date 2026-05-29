@@ -66,6 +66,26 @@ body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans G
 .item-tags{display:flex;gap:4px;flex-wrap:wrap}
 .tag{font-size:11px;padding:1px 6px;border-radius:4px;background:var(--accent-light);color:var(--accent)}
 .item-score{font-size:11px;color:var(--muted);margin-left:4px}
+.item-feedback{display:flex;gap:6px;margin-left:8px}
+.item-feedback .fbtn{padding:3px 10px;font-size:11px}
+.item-feedback .fbtn.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+.item-feedback .fbtn:disabled{cursor:default;opacity:.7}
+.item-feedback .fbtn:disabled:hover{background:var(--card);color:inherit;border-color:#e5e7eb}
+.item-feedback .fbtn.active:disabled:hover{background:var(--accent);color:#fff;border-color:var(--accent)}
+.search-box{display:flex;gap:6px;align-items:center}
+.search-box input{padding:5px 12px;border:1px solid #e5e7eb;border-radius:20px;font-size:12px;outline:none;width:180px;background:var(--card);color:var(--text)}
+.search-box input:focus{border-color:var(--accent)}
+.search-note{font-size:12px;color:var(--muted);margin-bottom:12px}
+.search-note a{color:var(--accent);cursor:pointer;text-decoration:none;margin-left:8px}
+.search-note a:hover{text-decoration:underline}
+.fetch-note{font-size:12px;color:var(--muted);margin-left:12px}
+.fetch-note.success{color:var(--green)}
+.fetch-note.error{color:var(--red)}
+.source-row .src-meta{display:flex;align-items:center;gap:10px}
+.source-row .src-name{font-weight:500}
+.source-row .src-error{color:var(--muted);font-size:11px;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.source-row .src-time{color:var(--muted);font-size:11px}
+.source-health-list{max-height:360px;overflow-y:auto}
 .loading{text-align:center;padding:60px;color:var(--muted)}
 .spinner{width:32px;height:32px;border:3px solid #e5e7eb;border-top-color:var(--accent);border-radius:50%;animation:spin .8s linear infinite;margin:0 auto 12px}
 @keyframes spin{to{transform:rotate(360deg)}}
@@ -175,6 +195,8 @@ details[open] .profile-summary::before{transform:rotate(90deg)}
       </div>
       <div class="sched-right">
         <span class="sched-topics" id="sched-topics"></span>
+        <button class="fbtn fbtn-primary" id="fetch-now-btn" onclick="triggerFetch(this)" style="margin-left:12px">&#x27F3; 立即抓取</button>
+        <span class="fetch-note" id="fetch-note"></span>
       </div>
     </div>
     <div id="daily-digest-section" class="panel daily-digest" style="display:none;margin-bottom:24px">
@@ -226,6 +248,7 @@ details[open] .profile-summary::before{transform:rotate(90deg)}
     <div class="two-col">
       <div class="panel"><h3>&#x1F525; 热门话题</h3><div id="topics-chart" style="height:320px"><div class="empty">暂无数据</div></div></div>
       <div class="panel"><h3>&#x1F4CA; 来源分布</h3><div id="sources-chart" style="height:320px"><div class="empty">暂无数据</div></div></div>
+      <div class="panel"><h3>&#x1F50C; 数据源状态</h3><div id="source-health-list" class="source-health-list"><div class="empty">暂无数据源状态（等待首次抓取）</div></div></div>
     </div>
     <div id="heatmap-section" class="panel" style="margin-bottom:24px;display:none">
       <h3>&#x1F5A7; 话题关联热力图</h3>
@@ -254,6 +277,10 @@ details[open] .profile-summary::before{transform:rotate(90deg)}
     <div class="items-section">
       <div class="items-header">
         <h3>&#x1F4CB; 最新信息</h3>
+        <div class="search-box">
+          <input type="text" id="search-input" placeholder="搜索信息（≥2 字）" onkeydown="if(event.key==='Enter')runSearch()">
+          <button class="fbtn" onclick="runSearch()">搜索</button>
+        </div>
         <div class="filter-btns">
           <button class="fbtn active" onclick="filterItems('all',this)">全部</button>
           <button class="fbtn" onclick="filterItems('high',this)">高</button>
@@ -261,6 +288,7 @@ details[open] .profile-summary::before{transform:rotate(90deg)}
           <button class="fbtn" onclick="filterItems('low',this)">低</button>
         </div>
       </div>
+      <div id="search-note" class="search-note" style="display:none"></div>
       <div id="items-list"><div class="empty">暂无数据，等待首次抓取...</div></div>
     </div>
   </div>
@@ -286,6 +314,7 @@ var COLORS = {
 /* ---- Helpers ---- */
 function q(id){return document.getElementById(id)}
 function fetchJSON(u){var opts={};if(apiKey)opts.headers={'Authorization':'Bearer '+apiKey};return fetch(u,opts).then(function(r){if(r.status===401){var k=prompt('请输入 API Key:');if(k){apiKey=k;sessionStorage.setItem('messageinfra_key',k);return fetchJSON(u)}throw new Error('401')}if(!r.ok)throw new Error(r.status);return r.json()})}
+function postJSON(u,body){var headers={'Content-Type':'application/json'};if(apiKey)headers['Authorization']='Bearer '+apiKey;return fetch(u,{method:'POST',headers:headers,body:JSON.stringify(body||{})}).then(function(r){if(r.status===401){var k=prompt('请输入 API Key:');if(k){apiKey=k;sessionStorage.setItem('messageinfra_key',k);return postJSON(u,body)}throw new Error('401')}if(!r.ok)throw new Error(r.status);return r.json()})}
 function timeAgo(iso){if(!iso)return '';var d=(Date.now()-new Date(iso).getTime())/1000;if(d<60)return'刚刚';if(d<3600)return Math.floor(d/60)+' 分钟前';if(d<86400)return Math.floor(d/3600)+' 小时前';return Math.floor(d/86400)+' 天前'}
 function esc(s){var d=document.createElement('div');d.textContent=s;return d.innerHTML}
 function showError(m){var e=q('error-banner');e.textContent=m;e.style.display='block'}
@@ -835,30 +864,117 @@ function renderItems(items){
   });
   applyFilter();
 }
+function itemCardHTML(item){
+  var uc=item.urgency==='high'?'badge-high':item.urgency==='medium'?'badge-medium':'badge-low';
+  var ul=item.urgency==='high'?'高':item.urgency==='medium'?'中':'低';
+  var t=esc(item.title||'无标题'),topics=(item.topics||[]).slice(0,4);
+  var safeUrl=item.url&&/^https?:\/\//i.test(item.url)?item.url:'';
+  var th=safeUrl?'<a href="'+esc(safeUrl)+'" target="_blank" rel="noopener noreferrer">'+t+'</a>':t;
+  var scoreTag='';
+  var fs=item.filter_score||0;
+  if(fs>=0.8){scoreTag='<span class="badge badge-pick">精选</span>'}
+  else if(fs>=0.6){scoreTag='<span class="badge badge-relevant">相关</span>'}
+  var scoreText=fs>0?'<span class="item-score">'+Math.round(fs*100)+'分</span>':'';
+  var feedback='';
+  if(item.id){
+    var id=esc(String(item.id));
+    feedback='<div class="item-feedback"><button class="fbtn" data-id="'+id+'" data-useful="true">&#x1F44D; 有用</button><button class="fbtn" data-id="'+id+'" data-useful="false">&#x1F44E; 无用</button></div>';
+  }
+  return'<div class="item-card"><div class="item-top"><div class="item-title">'+th+'</div><div class="item-badges"><span class="badge badge-src">'+esc(item.source||'')+'</span><span class="badge '+uc+'">'+ul+'</span>'+scoreTag+'</div></div>'+(item.summary?'<div class="item-summary">'+esc(item.summary)+'</div>':'')+'<div class="item-footer"><div class="item-tags">'+topics.map(function(tg){return'<span class="tag">'+esc(tg)+'</span>'}).join('')+scoreText+'</div><div style="display:flex;align-items:center;gap:8px"><span class="item-time">'+timeAgo(item.processed_at)+'</span>'+feedback+'</div></div></div>';
+}
 function applyFilter(){
   var el=q('items-list');
   var f=currentFilter==='all'?allItems:allItems.filter(function(i){return i.urgency===currentFilter});
   if(!f.length){el.innerHTML='<div class="empty">暂无数据，等待首次抓取...</div>';return}
   var visible=f.slice(0,displayCount);
-  el.innerHTML=visible.map(function(item){
-    var uc=item.urgency==='high'?'badge-high':item.urgency==='medium'?'badge-medium':'badge-low';
-    var ul=item.urgency==='high'?'高':item.urgency==='medium'?'中':'低';
-    var t=esc(item.title||'无标题'),topics=(item.topics||[]).slice(0,4);
-    var safeUrl=item.url&&/^https?:\/\//i.test(item.url)?item.url:'';
-    var th=safeUrl?'<a href="'+esc(safeUrl)+'" target="_blank" rel="noopener noreferrer">'+t+'</a>':t;
-    var scoreTag='';
-    var fs=item.filter_score||0;
-    if(fs>=0.8){scoreTag='<span class="badge badge-pick">精选</span>'}
-    else if(fs>=0.6){scoreTag='<span class="badge badge-relevant">相关</span>'}
-    var scoreText=fs>0?'<span class="item-score">'+Math.round(fs*100)+'分</span>':'';
-    return'<div class="item-card"><div class="item-top"><div class="item-title">'+th+'</div><div class="item-badges"><span class="badge badge-src">'+esc(item.source||'')+'</span><span class="badge '+uc+'">'+ul+'</span>'+scoreTag+'</div></div>'+(item.summary?'<div class="item-summary">'+esc(item.summary)+'</div>':'')+'<div class="item-footer"><div class="item-tags">'+topics.map(function(tg){return'<span class="tag">'+esc(tg)+'</span>'}).join('')+scoreText+'</div><span class="item-time">'+timeAgo(item.processed_at)+'</span></div></div>'
-  }).join('');
+  el.innerHTML=visible.map(itemCardHTML).join('');
   if(f.length>displayCount){
     el.innerHTML+='<div class="load-more-wrap"><button class="fbtn" onclick="showMore()">加载更多 (还有 '+(f.length-displayCount)+' 条)</button></div>';
   }
 }
 function showMore(){displayCount+=30;applyFilter()}
-function filterItems(f,btn){currentFilter=f;displayCount=30;var btns=document.querySelectorAll('.filter-btns .fbtn');for(var i=0;i<btns.length;i++)btns[i].classList.remove('active');btn.classList.add('active');applyFilter()}
+function filterItems(f,btn){clearSearch();currentFilter=f;displayCount=30;var btns=document.querySelectorAll('.filter-btns .fbtn');for(var i=0;i<btns.length;i++)btns[i].classList.remove('active');btn.classList.add('active');applyFilter()}
+
+/* ---- Feedback (delegated, attached once) ---- */
+function attachFeedbackListener(){
+  var list=q('items-list');
+  if(!list||list.dataset.fbBound)return;
+  list.dataset.fbBound='1';
+  list.addEventListener('click',function(e){
+    var btn=e.target.closest('.item-feedback .fbtn');
+    if(!btn||btn.disabled)return;
+    var id=btn.dataset.id;
+    if(!id)return;
+    var useful=btn.dataset.useful==='true';
+    var group=btn.parentElement;
+    group.querySelectorAll('.fbtn').forEach(function(b){b.disabled=true});
+    btn.classList.add('active');
+    postJSON('/api/v1/feedback',{item_id:id,useful:useful}).catch(function(){
+      btn.classList.remove('active');
+      group.querySelectorAll('.fbtn').forEach(function(b){b.disabled=false});
+    });
+  });
+}
+
+/* ---- Search ---- */
+function clearSearch(){var note=q('search-note');if(note){note.style.display='none';note.innerHTML='';}var inp=q('search-input');if(inp)inp.value='';}
+function exitSearch(){clearSearch();displayCount=30;applyFilter();}
+function runSearch(){
+  var inp=q('search-input');
+  var query=(inp&&inp.value||'').trim();
+  if(query.length<2)return;
+  var note=q('search-note');
+  note.style.display='block';
+  note.textContent='搜索中…';
+  fetchJSON('/api/v1/search?q='+encodeURIComponent(query)+'&limit=30').then(function(d){
+    var items=(d&&d.items)||[];
+    note.innerHTML='搜索 “'+esc(query)+'”：'+((d&&d.total)||items.length)+' 条结果 <a onclick="exitSearch()">清除</a>';
+    var el=q('items-list');
+    if(!items.length){el.innerHTML='<div class="empty">未找到匹配结果</div>';return;}
+    el.innerHTML=items.map(itemCardHTML).join('');
+  }).catch(function(){
+    note.innerHTML='搜索失败 <a onclick="exitSearch()">清除</a>';
+  });
+}
+
+/* ---- Trigger fetch ---- */
+function triggerFetch(btn){
+  var note=q('fetch-note');
+  btn.disabled=true;
+  var orig=btn.innerHTML;
+  btn.innerHTML='抓取中…';
+  note.className='fetch-note';
+  note.textContent='';
+  postJSON('/api/v1/fetch',{}).then(function(d){
+    note.className='fetch-note success';
+    note.textContent='抓取 '+(d.total||0)+' 条，通过 '+(d.filtered_in||0)+' 条';
+    loadData();
+  }).catch(function(e){
+    note.className='fetch-note error';
+    note.textContent=(''+e.message).indexOf('503')>=0?'调度器未运行':'抓取失败';
+  }).then(function(){
+    btn.disabled=false;
+    btn.innerHTML=orig;
+  });
+}
+
+/* ---- Source health ---- */
+function renderSourceHealth(d){
+  var el=q('source-health-list');
+  if(!el)return;
+  var sources=(d&&d.sources)||[];
+  if(!sources.length){el.innerHTML='<div class="empty">暂无数据源状态（等待首次抓取）</div>';return;}
+  el.innerHTML=sources.map(function(s){
+    var ok=!!s.ok;
+    var badgeCls=ok?'status-ok':'status-offline';
+    var badgeText=ok?'正常':'失败';
+    var errHtml=(!ok&&s.error)?'<span class="src-error" title="'+esc(s.error)+'">'+esc(s.error)+'</span>':'';
+    var timeHtml=s.fetched_at?'<span class="src-time">'+timeAgo(s.fetched_at)+'</span>':'';
+    return '<div class="source-row"><div class="src-meta"><span class="src-name">'+esc(s.source||'')+'</span>'+
+      '<span class="status-badge '+badgeCls+'"><span class="dot"></span>'+badgeText+'</span>'+errHtml+'</div>'+
+      '<div class="src-meta"><span class="cnt">'+(s.count||0)+'</span>'+timeHtml+'</div></div>';
+  }).join('');
+}
 
 /* ---- Profile / interests editor (multi-dimensional) ---- */
 var TYPE_OPTIONS = ['paper','blog','news','discussion','code','release'];
@@ -1063,7 +1179,8 @@ function loadData(){
     fetchJSON('/api/v1/briefing').then(function(d){briefing=d}).catch(function(){}),
     fetchJSON('/api/v1/scheduler').then(renderScheduler).catch(function(){}),
     fetchJSON('/api/v1/daily-digest').then(renderDailyDigest).catch(function(){}),
-    fetchJSON('/api/v1/profile').then(renderProfile).catch(function(){})
+    fetchJSON('/api/v1/profile').then(renderProfile).catch(function(){}),
+    fetchJSON('/api/v1/sources').then(renderSourceHealth).catch(function(){})
   ]).then(function(){
     q('loading').style.display='none';
     q('content').style.display='block';
@@ -1087,6 +1204,7 @@ function loadData(){
     updateRefreshTime();
   });
 }
+attachFeedbackListener();
 loadData();
 setInterval(loadData,300000);
 setInterval(updateRefreshTime,30000);

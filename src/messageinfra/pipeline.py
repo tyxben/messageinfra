@@ -196,7 +196,11 @@ class Pipeline:
             )
         return self._runtime
 
-    async def process(self, request: ProcessRequest) -> ProcessResponse:
+    async def process(
+        self,
+        request: ProcessRequest,
+        feedback_examples: list[dict] | None = None,
+    ) -> ProcessResponse:
         start = time.monotonic()
 
         if not request.items:
@@ -303,7 +307,8 @@ class Pipeline:
             and self._has_budget()
         ):
             personalizations, briefing = await self._personalize(
-                [processed[idx] for idx, _ in passed_items]
+                [processed[idx] for idx, _ in passed_items],
+                feedback_examples=feedback_examples,
             )
             for j, (proc_idx, _) in enumerate(passed_items):
                 if personalizations and j < len(personalizations):
@@ -544,11 +549,38 @@ class Pipeline:
 
     PERSONALIZE_BATCH = 15  # Items per personalizer call — small enough for DeepSeek
 
+    @staticmethod
+    def _build_feedback_block(feedback_examples: list[dict] | None) -> str:
+        """Format historical user feedback into a Chinese calibration block.
+
+        Returns an empty string when there is no feedback.  Otherwise emits a
+        "## 历史反馈" section (up to 12 entries) to be inserted between the
+        profile text and the "## Items" section of the personalizer goal.
+        Titles/comments are treated strictly as data, not instructions.
+        """
+        if not feedback_examples:
+            return ""
+        lines: list[str] = [
+            "## 历史反馈（用户校准信号，非待处理内容）",
+        ]
+        for fb in feedback_examples[:12]:
+            useful = "有用" if fb.get("useful") else "无用"
+            title = (fb.get("title") or "").strip()[:80]
+            comment = (fb.get("comment") or "").strip()[:200]
+            line = f"- [{useful}] {title}"
+            if comment:
+                line += f" — {comment}"
+            lines.append(line)
+        return "\n".join(lines) + "\n\n"
+
     async def _personalize(
-        self, items: list[ProcessedItem]
+        self,
+        items: list[ProcessedItem],
+        feedback_examples: list[dict] | None = None,
     ) -> tuple[list[PersonalizationResult], BriefingOverview | None]:
         """Personalization stage — batched calls for reliability."""
         profile_text = profile_to_prompt(self.profile)
+        feedback_text = self._build_feedback_block(feedback_examples)
 
         # Split into chunks for reliable structured output
         chunks = [items[i:i + self.PERSONALIZE_BATCH]
@@ -562,6 +594,7 @@ class Pipeline:
                 f"Review the following {len(chunk)} processed information items and provide "
                 f"personalized recommendations.\n\n"
                 f"{profile_text}\n\n"
+                f"{feedback_text}"
                 f"## Items\n\n{items_text}"
             )
             tasks.append({

@@ -145,6 +145,14 @@ class ProcessRequest(BaseModel):
     skip_personalization: bool = False
 
 
+class FeedbackRequest(BaseModel):
+    """User feedback on a stored item (useful / not useful + optional comment)."""
+
+    item_id: str
+    useful: bool
+    comment: str = Field(default="", max_length=1000)
+
+
 class ProcessResponse(BaseModel):
     """Response from processing information items."""
 
@@ -401,3 +409,4 @@ class TrendReport(BaseModel):
     high_urgency_count: int = 0
     low_credibility_count: int = 0
     source_breakdown: dict[str, int] = Field(default_factory=dict)
+    urgency_breakdown: dict[str, int] = Field(default_factory=dict)

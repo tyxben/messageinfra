@@ -342,16 +342,151 @@ class TestBriefingSave:
             result = await scheduler.run_once()
 
         assert result.status == "completed"
-        mock_memory_set.assert_awaited_once()
-        call_args = mock_memory_set.call_args
-        assert call_args[0][0] == "latest_briefing"
+        # run_once now persists multiple memory keys per cycle (source_health,
+        # latest_briefing, and the daily-summary markers). Locate the
+        # latest_briefing call specifically rather than asserting a single call.
         import json
-        saved_data = json.loads(call_args[0][1])
+        briefing_calls = [
+            c for c in mock_memory_set.await_args_list if c[0][0] == "latest_briefing"
+        ]
+        assert len(briefing_calls) == 1
+        saved_data = json.loads(briefing_calls[0][0][1])
         assert saved_data["executive_summary"] == "AI is evolving fast."
         assert saved_data["key_trends"] == ["LLM agents", "Multimodal models"]
         assert saved_data["action_items"] == ["Review latest papers"]
         assert "generated_at" in saved_data
         assert saved_data["items_count"] == 1
+
+
+class TestSourceHealthPersistence:
+    """Tests for persisting per-source health metadata during run_once."""
+
+    @pytest.mark.asyncio
+    async def test_run_once_persists_source_health(self, tmp_db_path: str) -> None:
+        """run_once writes a 'source_health' memory key describing each source."""
+        import json
+
+        good = _make_source(name="good-src", items=[make_item(source="good-src")])
+        bad = _make_source(name="bad-src", error=RuntimeError("boom"))
+        response = _make_response(n_items=1)
+
+        scheduler = Scheduler(storage_path=tmp_db_path)
+
+        with (
+            patch.object(scheduler._registry, "by_topics", return_value=[good, bad]),
+            patch.object(scheduler._pipeline, "process", new_callable=AsyncMock, return_value=response),
+            patch.object(scheduler._storage, "save_batch", new_callable=AsyncMock, return_value=1),
+            patch.object(scheduler._storage, "existing_hashes", new_callable=AsyncMock, return_value=set()),
+            patch.object(scheduler._storage, "purge_old_items", new_callable=AsyncMock, return_value=0),
+            patch.object(scheduler, "_check_and_run_daily_summary", new_callable=AsyncMock),
+            patch.object(scheduler, "_precompute_caches", new_callable=AsyncMock),
+            patch.object(scheduler._storage, "memory_set", new_callable=AsyncMock) as mock_memory_set,
+            patch.object(scheduler._storage, "memory_get", new_callable=AsyncMock, return_value=None),
+        ):
+            await scheduler.run_once()
+
+        # Locate the source_health write specifically.
+        health_calls = [
+            c for c in mock_memory_set.await_args_list if c[0][0] == "source_health"
+        ]
+        assert len(health_calls) == 1
+        health = json.loads(health_calls[0][0][1])
+        # One health record per source, regardless of success/failure.
+        assert len(health) == 2
+        by_name = {h["source"]: h for h in health}
+        assert by_name["good-src"]["ok"] is True
+        assert by_name["good-src"]["count"] == 1
+        assert by_name["good-src"]["error"] == ""
+        assert by_name["bad-src"]["ok"] is False
+        assert by_name["bad-src"]["count"] == 0
+        assert "boom" in by_name["bad-src"]["error"]
+        # ISO-8601 timestamp present on each record.
+        assert by_name["good-src"]["fetched_at"]
+
+    @pytest.mark.asyncio
+    async def test_source_health_persist_failure_is_non_fatal(self, tmp_db_path: str) -> None:
+        """A failure writing source_health must not abort the run."""
+        source = _make_source(items=[make_item()])
+        response = _make_response(n_items=1)
+
+        scheduler = Scheduler(storage_path=tmp_db_path)
+
+        async def _failing_set(key, value):
+            if key == "source_health":
+                raise OSError("disk full")
+
+        with (
+            patch.object(scheduler._registry, "by_topics", return_value=[source]),
+            patch.object(scheduler._pipeline, "process", new_callable=AsyncMock, return_value=response),
+            patch.object(scheduler._storage, "save_batch", new_callable=AsyncMock, return_value=1),
+            patch.object(scheduler._storage, "existing_hashes", new_callable=AsyncMock, return_value=set()),
+            patch.object(scheduler._storage, "purge_old_items", new_callable=AsyncMock, return_value=0),
+            patch.object(scheduler, "_check_and_run_daily_summary", new_callable=AsyncMock),
+            patch.object(scheduler, "_precompute_caches", new_callable=AsyncMock),
+            patch.object(scheduler._storage, "memory_set", new=_failing_set),
+            patch.object(scheduler._storage, "memory_get", new_callable=AsyncMock, return_value=None),
+        ):
+            result = await scheduler.run_once()
+
+        assert result.status == "completed"
+        assert scheduler.run_count == 1
+
+
+class TestRunOnceDailySummary:
+    """run_once should invoke the daily-summary maintenance (idempotent)."""
+
+    @pytest.mark.asyncio
+    async def test_run_once_invokes_daily_summary(self, tmp_db_path: str) -> None:
+        source = _make_source(items=[make_item()])
+        response = _make_response(n_items=1)
+
+        scheduler = Scheduler(storage_path=tmp_db_path)
+
+        with (
+            patch.object(scheduler._registry, "by_topics", return_value=[source]),
+            patch.object(scheduler._pipeline, "process", new_callable=AsyncMock, return_value=response),
+            patch.object(scheduler._storage, "save_batch", new_callable=AsyncMock, return_value=1),
+            patch.object(scheduler._storage, "existing_hashes", new_callable=AsyncMock, return_value=set()),
+            patch.object(scheduler._storage, "purge_old_items", new_callable=AsyncMock, return_value=0),
+            patch.object(scheduler._storage, "memory_set", new_callable=AsyncMock),
+            patch.object(scheduler._storage, "memory_get", new_callable=AsyncMock, return_value=None),
+            patch.object(scheduler, "_precompute_caches", new_callable=AsyncMock),
+            patch.object(
+                scheduler, "_check_and_run_daily_summary", new_callable=AsyncMock,
+            ) as mock_daily,
+        ):
+            await scheduler.run_once()
+
+        mock_daily.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_daily_summary_failure_is_non_fatal(self, tmp_db_path: str) -> None:
+        """If the daily-summary step raises, run_once still completes."""
+        source = _make_source(items=[make_item()])
+        response = _make_response(n_items=1)
+
+        scheduler = Scheduler(storage_path=tmp_db_path)
+
+        with (
+            patch.object(scheduler._registry, "by_topics", return_value=[source]),
+            patch.object(scheduler._pipeline, "process", new_callable=AsyncMock, return_value=response),
+            patch.object(scheduler._storage, "save_batch", new_callable=AsyncMock, return_value=1),
+            patch.object(scheduler._storage, "existing_hashes", new_callable=AsyncMock, return_value=set()),
+            patch.object(scheduler._storage, "purge_old_items", new_callable=AsyncMock, return_value=0),
+            patch.object(scheduler._storage, "memory_set", new_callable=AsyncMock),
+            patch.object(scheduler._storage, "memory_get", new_callable=AsyncMock, return_value=None),
+            patch.object(scheduler, "_precompute_caches", new_callable=AsyncMock),
+            patch.object(
+                scheduler,
+                "_check_and_run_daily_summary",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("daily summary blew up"),
+            ),
+        ):
+            result = await scheduler.run_once()
+
+        assert result.status == "completed"
+        assert scheduler.run_count == 1
 
 
 class TestLifecycle:
