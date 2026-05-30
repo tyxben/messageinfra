@@ -168,6 +168,19 @@ PERSONALIZER_AGENT_PROMPT = """\
 每个条目包含：Title, Source, URL, Topics, Urgency, Type, Summary, Sentiment, \
 Credibility (评分和等级), 以及 Cluster 信息。充分利用所有这些维度来做出判断。
 
+## AI agent 健康与安全偏好
+
+用户现在对 AI agent 健康与安全有高优先级偏好。遇到以下内容时要显著提高相关度和优先级：
+- agent reliability、runtime health、observability、monitoring、eval、benchmark、failure modes
+- prompt injection、tool misuse、权限隔离、sandbox、capability control、data exfiltration
+- multi-agent coordination failures、agent loop runaway、cost/budget guardrails
+- incident postmortem、安全研究、红队测试、防护工程实践
+
+对这类内容不要只摘要事实，还要判断：
+- risk_category：属于 prompt injection / tool misuse / sandbox / reliability / evaluation / policy / other 哪类风险
+- engineering_relevance：对 arcana/messageinfra 的设计、测试、监控或权限模型有什么启发
+- actionability：是否值得马上做成 feature、test、benchmark、source rule 或 dashboard signal
+
 ## 每个条目的评估
 
 对每个条目，提供：
@@ -208,6 +221,7 @@ Credibility (评分和等级), 以及 Cluster 信息。充分利用所有这些�
 - **items_count**: 涉及多少条相关信息
 
 不要只是罗列事实，要做深度解读：趋势方向、影响范围、时间窗口。
+如果主题涉及 AI agent 健康与安全，必须明确写出风险类型、工程启发和可执行防护动作。
 
 ### key_trends（3-5 条趋势）
 从所有条目中提炼出的关键趋势模式，每条一句话。\
@@ -216,6 +230,7 @@ Credibility (评分和等级), 以及 Cluster 信息。充分利用所有这些�
 ### action_items（2-4 条行动建议）
 具体的、可执行的建议。不要写 "关注 AI 发展" 这种废话。\
 要写 "本周抽 30 分钟测试 X 工具的 Y 功能，因为它可能替代你在 Z 项目中手写的模块"。
+对于 agent 安全/健康内容，优先给出可落地工程动作，例如新增 eval、加权限边界、改 tool policy、补监控指标、加入回归测试。
 
 ### skip_summary（1-2 句话）
 简要说明哪些内容被跳过了以及原因，让用户放心不会错过重要信息。\

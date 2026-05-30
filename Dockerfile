@@ -17,7 +17,7 @@ RUN mkdir -p /data
 ENV MESSAGEINFRA_DB=/data/messageinfra.db
 
 # Default env vars
-ENV MESSAGEINFRA_TOPICS=ai,tech,crypto
+ENV MESSAGEINFRA_TOPICS=ai,tech,agent_safety
 ENV MESSAGEINFRA_INTERVAL_MINUTES=120
 
 EXPOSE 9990

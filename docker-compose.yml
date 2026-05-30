@@ -12,7 +12,7 @@ services:
       - .env
     environment:
       - MESSAGEINFRA_DB=/data/messageinfra.db
-      - MESSAGEINFRA_TOPICS=ai,tech,crypto
+      - MESSAGEINFRA_TOPICS=ai,tech,agent_safety
       - MESSAGEINFRA_INTERVAL_MINUTES=720
       - MESSAGEINFRA_PROFILE=/app/profile.yaml
     restart: unless-stopped

@@ -91,6 +91,31 @@ class TestRunOnce:
         source.close.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_truncates_before_process_request_validation(
+        self, tmp_db_path: str
+    ) -> None:
+        """Large fetch bursts are truncated before building ProcessRequest."""
+        items = [make_item(source="burst", content=f"item {i}") for i in range(250)]
+        source = _make_source(items=items)
+        scheduler = Scheduler(config=Config(max_batch_size=500), storage_path=tmp_db_path)
+
+        async def fake_process(request, feedback_examples=None):
+            assert len(request.items) == 200
+            return _make_response(n_items=0)
+
+        with (
+            patch.object(scheduler._registry, "by_topics", return_value=[source]),
+            patch.object(scheduler._pipeline, "process", new_callable=AsyncMock, side_effect=fake_process) as mock_process,
+            patch.object(scheduler._storage, "save_batch", new_callable=AsyncMock, return_value=0),
+            patch.object(scheduler._storage, "existing_hashes", new_callable=AsyncMock, return_value=set()),
+            patch.object(scheduler._storage, "memory_set", new_callable=AsyncMock),
+        ):
+            result = await scheduler.run_once()
+
+        assert result.status == "completed"
+        mock_process.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_source_failure_partial_success(self, tmp_db_path: str) -> None:
         """If one source fails, others still contribute items."""
         good_source = _make_source(name="good", items=[make_item(source="good")])

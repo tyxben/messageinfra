@@ -47,6 +47,11 @@ CURATED_FEEDS: dict[str, list[dict[str, str]]] = {
         {"url": "https://www.deepmind.com/blog/rss.xml", "name": "DeepMind Blog"},
         {"url": "https://rsshub.app/arxiv/search_query=cat:cs.AI&sortBy=submittedDate&sortOrder=descending", "name": "arXiv AI Papers"},
     ],
+    "agent_safety": [
+        {"url": "https://simonwillison.net/atom/everything/", "name": "Simon Willison"},
+        {"url": "https://www.lesswrong.com/feed.xml", "name": "LessWrong"},
+        {"url": "https://openai.com/blog/rss.xml", "name": "OpenAI Blog"},
+    ],
     "tech": [
         {"url": "https://news.ycombinator.com/rss", "name": "Hacker News"},
         {"url": "https://www.theverge.com/rss/index.xml", "name": "The Verge"},
@@ -108,6 +113,14 @@ NATIVE_SOURCES: dict[str, list[dict]] = {
         {"type": "newsapi", "kwargs": {"query": "artificial intelligence"}, "key": "newsapi"},
         {"type": "tavily", "kwargs": {"query": "latest AI breakthroughs"}, "key": "tavily"},
         {"type": "serper", "kwargs": {"query": "AI agents LLM", "search_type": "news"}, "key": "serper"},
+    ],
+    "agent_safety": [
+        {"type": "arxiv", "kwargs": {"query": 'all:"AI agent" AND (all:safety OR all:security OR all:reliability)', "max_items": 10}},
+        {"type": "arxiv", "kwargs": {"query": 'all:"prompt injection" OR all:"tool misuse" OR all:"LLM security"', "max_items": 10}},
+        {"type": "semanticscholar", "kwargs": {"query": "AI agent safety reliability prompt injection tool use", "max_items": 10}},
+        {"type": "semanticscholar", "kwargs": {"query": "LLM agent evaluation monitoring failure modes", "max_items": 10}},
+        {"type": "serper", "kwargs": {"query": "AI agent security prompt injection tool misuse", "search_type": "news"}, "key": "serper"},
+        {"type": "tavily", "kwargs": {"query": "AI agent reliability monitoring safety prompt injection"}, "key": "tavily"},
     ],
     "tech": [
         {"type": "lobsters", "kwargs": {"feed": "hottest", "max_items": 20}},

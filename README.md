@@ -115,14 +115,14 @@ docker compose up -d --build
 | `MESSAGEINFRA_SERVER_KEY` | HTTP API 鉴权 Bearer token | 为空 = **鉴权关闭**；设置后受保护端点需 `Authorization: Bearer <key>` |
 | `MESSAGEINFRA_AUTH_OPTIONAL` | 抑制“未设鉴权”的启动告警 | 设为 `1` / `true` 仅在 dev 下消除 warning |
 | `MESSAGEINFRA_CORS_ORIGINS` | 允许的 CORS 来源（逗号分隔） | 默认 `http://localhost:9990,http://127.0.0.1:9990` |
-| `MESSAGEINFRA_TOPICS` | 调度器抓取的主题（逗号分隔） | 默认 `ai,tech,crypto` |
+| `MESSAGEINFRA_TOPICS` | 调度器抓取的主题（逗号分隔） | 默认 `ai,tech,agent_safety` |
 | `MESSAGEINFRA_INTERVAL_MINUTES` | 调度器抓取间隔（分钟） | 默认 `720`（12 小时；Docker 默认同 720） |
 | `MESSAGEINFRA_PROFILE` | 用户 profile YAML 路径 | 可选，留空则自动探测 `profile.yaml` 等 |
 | `MESSAGEINFRA_DB` | SQLite 数据库路径 | 默认 `messageinfra.db`（Docker 内为 `/data/messageinfra.db`） |
 
 鉴权说明：默认 **鉴权关闭**（任何人可访问 API）。只有设置了 `MESSAGEINFRA_SERVER_KEY` 后才会开启 Bearer 校验。默认 `docker-compose` 只绑定 `127.0.0.1` 尚可，但**只要服务可能被 localhost 之外访问（改端口映射 / 加反代 / 暴露公网），就必须设置该 key**——否则 `/fetch`、`/archive`、`/profile`、`/feedback` 等写端点对任意可达者开放（启动时未设会打印告警）。
 
-可选主题（`MESSAGEINFRA_TOPICS` 可选值，由源注册表内置）：`ai`、`tech`、`finance`、`crypto`、`china`、`opensource`、`world`、`science`。
+可选主题（`MESSAGEINFRA_TOPICS` 可选值，由源注册表内置）：`ai`、`agent_safety`、`tech`、`finance`、`crypto`、`china`、`opensource`、`world`、`science`。
 
 ---
 

@@ -33,6 +33,8 @@ from .trend import TrendAnalyzer
 
 logger = logging.getLogger(__name__)
 
+PROCESS_REQUEST_ITEM_LIMIT = 200
+
 
 class Scheduler:
     """Periodic information fetching and processing."""
@@ -193,7 +195,15 @@ class Scheduler:
                 fb = await self._storage.recent_feedback(limit=12)
             except Exception:
                 fb = []
-            request = ProcessRequest(items=all_items)
+            max_items = min(self._config.max_batch_size, PROCESS_REQUEST_ITEM_LIMIT)
+            process_items = all_items[:max_items]
+            if len(process_items) < len(all_items):
+                logger.info(
+                    "Scheduler truncating fetched items before processing: %d → %d",
+                    len(all_items),
+                    len(process_items),
+                )
+            request = ProcessRequest(items=process_items)
             response = await self._pipeline.process(request, feedback_examples=fb)
 
         # 4. Store results

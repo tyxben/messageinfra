@@ -8,6 +8,13 @@ interests:
     time_decay: normal
     preferred_sources: [arXiv, Hacker News, GitHub]
     note: 正在开发 arcana 框架，关注 agent 架构、tool use、ReAct 模式
+  - topic: AI agent 健康与安全
+    weight: 1.0
+    preferred_types: [paper, blog, discussion, code]
+    depth: deep
+    time_decay: normal
+    preferred_sources: [arXiv, GitHub, Hacker News, LessWrong]
+    note: 重点关注 agent reliability、运行时健康监控、权限隔离、prompt injection、tool misuse、失效模式、评估与防护工程实践
   - topic: LLM infrastructure
     weight: 0.9
     preferred_types: [paper, blog, code]

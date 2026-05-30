@@ -123,6 +123,25 @@ class TestByTopics:
         expected_names = [f["name"] for f in CURATED_FEEDS["ai"]]
         assert names == expected_names
 
+    def test_agent_safety_topic_has_curated_and_native_sources(self):
+        reg = SourceRegistry(source_keys={"serper": "serp", "tavily": "tvly"})
+        sources = reg.by_topics(["agent_safety"])
+
+        rss_sources = [s for s in sources if isinstance(s, RssSource)]
+        assert [s.name for s in rss_sources] == [
+            feed["name"] for feed in CURATED_FEEDS["agent_safety"]
+        ]
+        names = [s.name for s in sources]
+        assert any(name.startswith("arxiv:") for name in names)
+        assert any(name.startswith("s2:") for name in names)
+        assert any(name.startswith("serper:") for name in names)
+        assert any(name.startswith("tavily:") for name in names)
+
+    def test_agent_safety_topic_is_available(self):
+        reg = SourceRegistry()
+        assert "agent_safety" in reg.topics
+        assert "agent_safety" in ALL_TOPICS
+
 
 # ---------------------------------------------------------------------------
 # SourceRegistry.all_sources
