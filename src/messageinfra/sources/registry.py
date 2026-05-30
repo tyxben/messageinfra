@@ -320,7 +320,23 @@ class SourceRegistry:
         and *health* is a list of per-source dicts with keys ``source``,
         ``ok``, ``count``, ``error``, and ``fetched_at`` (ISO-8601 UTC).
         """
+        import re
         from datetime import datetime, timezone
+
+        def _safe_error(exc: BaseException) -> str:
+            """Client-safe error string with URLs/credentials redacted.
+
+            Raw exception text can embed request URLs carrying API keys
+            (NewsAPI / AlphaVantage put the key in the query string), so this
+            is surfaced via /api/v1/sources only after scrubbing.
+            """
+            msg = re.sub(r"https?://\S+", "<url>", str(exc))
+            msg = re.sub(
+                r"(?i)(api[_-]?key|token|secret|password)=[^\s&]+",
+                r"\1=<redacted>",
+                msg,
+            ).strip()[:200]
+            return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
 
         async def _fetch_one(src: Source) -> tuple[list[InfoItem], dict]:
             health = {
@@ -337,16 +353,35 @@ class SourceRegistry:
             except Exception as exc:
                 logger.warning("Failed to fetch from %s: %s", src.name, exc)
                 health["ok"] = False
-                health["error"] = str(exc)
+                health["error"] = _safe_error(exc)
                 health["fetched_at"] = datetime.now(timezone.utc).isoformat()
                 return [], health
             finally:
-                await src.close()
+                # A source's close() must never sink the whole batch.
+                try:
+                    await src.close()
+                except Exception as close_exc:
+                    logger.warning("Error closing source %s: %s", src.name, close_exc)
 
-        results = await asyncio.gather(*[_fetch_one(s) for s in sources])
+        results = await asyncio.gather(
+            *[_fetch_one(s) for s in sources], return_exceptions=True
+        )
         all_items: list[InfoItem] = []
         health_list: list[dict] = []
-        for items, health in results:
+        for src, res in zip(sources, results):
+            if isinstance(res, BaseException):
+                # _fetch_one shouldn't raise (it guards fetch + close), but keep
+                # the batch alive even if it ever does.
+                logger.warning("Source %s crashed unexpectedly: %s", src.name, res)
+                health_list.append({
+                    "source": src.name,
+                    "ok": False,
+                    "count": 0,
+                    "error": _safe_error(res),
+                    "fetched_at": datetime.now(timezone.utc).isoformat(),
+                })
+                continue
+            items, health = res
             all_items.extend(items)
             health_list.append(health)
         return all_items, health_list

@@ -521,6 +521,13 @@ class Storage:
         )
         await self.db.commit()
 
+    async def item_exists(self, item_id: str) -> bool:
+        """Return True if a processed item with this id is stored."""
+        cursor = await self.db.execute(
+            "SELECT 1 FROM items WHERE id = ? LIMIT 1", (item_id,)
+        )
+        return (await cursor.fetchone()) is not None
+
     async def recent_feedback(self, limit: int = 20) -> list[dict[str, Any]]:
         """Get recent feedback with item titles for few-shot examples."""
         limit = min(max(limit, 1), 100)

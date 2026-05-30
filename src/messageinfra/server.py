@@ -147,12 +147,22 @@ _cors_origins = [
     if origin.strip()
 ]
 
+# A wildcard origin combined with credentials is the textbook-unsafe CORS
+# setup, so if someone sets MESSAGEINFRA_CORS_ORIGINS=* we drop credentials
+# rather than reflect arbitrary origins with cookies/Authorization.
+_cors_allow_credentials = "*" not in _cors_origins
+if not _cors_allow_credentials:
+    logger.warning(
+        "MESSAGEINFRA_CORS_ORIGINS contains '*' — disabling allow_credentials "
+        "to avoid an unsafe CORS configuration."
+    )
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
-    allow_credentials=True,
+    allow_credentials=_cors_allow_credentials,
     allow_methods=["*"],
-    allow_headers=["*"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 # Body size limit runs before CORS (Starlette middleware stack is LIFO)
 app.add_middleware(BodySizeLimitMiddleware)
@@ -498,12 +508,17 @@ async def search_items(
 async def submit_feedback(body: FeedbackRequest) -> dict:
     """Record user feedback (useful / not useful) on a stored item.
 
-    No rate limiting — feedback is a lightweight, idempotent upsert.
+    Rejects unknown item_ids: feedback's primary key is item_id, so accepting
+    arbitrary/forged ids would let the table grow without bound. Real ids are
+    capped by the items retention limit.
     """
     item_id = body.item_id.strip()
     if not item_id:
         raise HTTPException(status_code=400, detail="item_id must be non-empty")
-    await get_storage().mark_feedback(item_id, body.useful, body.comment)
+    storage = get_storage()
+    if not await storage.item_exists(item_id):
+        raise HTTPException(status_code=404, detail="Unknown item_id")
+    await storage.mark_feedback(item_id, body.useful, body.comment)
     return {"status": "ok", "item_id": item_id}
 
 

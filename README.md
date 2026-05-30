@@ -120,7 +120,7 @@ docker compose up -d --build
 | `MESSAGEINFRA_PROFILE` | 用户 profile YAML 路径 | 可选，留空则自动探测 `profile.yaml` 等 |
 | `MESSAGEINFRA_DB` | SQLite 数据库路径 | 默认 `messageinfra.db`（Docker 内为 `/data/messageinfra.db`） |
 
-鉴权说明：默认 **鉴权关闭**（任何人可访问 API）。只有设置了 `MESSAGEINFRA_SERVER_KEY` 后才会开启 Bearer 校验。生产环境务必设置该 key（启动时未设会打印告警）。
+鉴权说明：默认 **鉴权关闭**（任何人可访问 API）。只有设置了 `MESSAGEINFRA_SERVER_KEY` 后才会开启 Bearer 校验。默认 `docker-compose` 只绑定 `127.0.0.1` 尚可，但**只要服务可能被 localhost 之外访问（改端口映射 / 加反代 / 暴露公网），就必须设置该 key**——否则 `/fetch`、`/archive`、`/profile`、`/feedback` 等写端点对任意可达者开放（启动时未设会打印告警）。
 
 可选主题（`MESSAGEINFRA_TOPICS` 可选值，由源注册表内置）：`ai`、`tech`、`finance`、`crypto`、`china`、`opensource`、`world`、`science`。
 

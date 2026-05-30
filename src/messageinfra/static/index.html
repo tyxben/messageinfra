@@ -316,7 +316,7 @@ function q(id){return document.getElementById(id)}
 function fetchJSON(u){var opts={};if(apiKey)opts.headers={'Authorization':'Bearer '+apiKey};return fetch(u,opts).then(function(r){if(r.status===401){var k=prompt('请输入 API Key:');if(k){apiKey=k;sessionStorage.setItem('messageinfra_key',k);return fetchJSON(u)}throw new Error('401')}if(!r.ok)throw new Error(r.status);return r.json()})}
 function postJSON(u,body){var headers={'Content-Type':'application/json'};if(apiKey)headers['Authorization']='Bearer '+apiKey;return fetch(u,{method:'POST',headers:headers,body:JSON.stringify(body||{})}).then(function(r){if(r.status===401){var k=prompt('请输入 API Key:');if(k){apiKey=k;sessionStorage.setItem('messageinfra_key',k);return postJSON(u,body)}throw new Error('401')}if(!r.ok)throw new Error(r.status);return r.json()})}
 function timeAgo(iso){if(!iso)return '';var d=(Date.now()-new Date(iso).getTime())/1000;if(d<60)return'刚刚';if(d<3600)return Math.floor(d/60)+' 分钟前';if(d<86400)return Math.floor(d/3600)+' 小时前';return Math.floor(d/86400)+' 天前'}
-function esc(s){var d=document.createElement('div');d.textContent=s;return d.innerHTML}
+function esc(s){var d=document.createElement('div');d.textContent=s;return d.innerHTML.replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
 function showError(m){var e=q('error-banner');e.textContent=m;e.style.display='block'}
 function hideError(){q('error-banner').style.display='none'}
 
@@ -868,7 +868,7 @@ function itemCardHTML(item){
   var uc=item.urgency==='high'?'badge-high':item.urgency==='medium'?'badge-medium':'badge-low';
   var ul=item.urgency==='high'?'高':item.urgency==='medium'?'中':'低';
   var t=esc(item.title||'无标题'),topics=(item.topics||[]).slice(0,4);
-  var safeUrl=item.url&&/^https?:\/\//i.test(item.url)?item.url:'';
+  var safeUrl=(item.url&&/^https?:\/\//i.test(item.url)&&!/[\s"'<>]/.test(item.url))?item.url:'';
   var th=safeUrl?'<a href="'+esc(safeUrl)+'" target="_blank" rel="noopener noreferrer">'+t+'</a>':t;
   var scoreTag='';
   var fs=item.filter_score||0;

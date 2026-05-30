@@ -1427,6 +1427,13 @@ class TestFeedbackEndpoint:
         await store.open()
         srv._storage = store
         try:
+            # Seed the referenced item so the existence check passes.
+            await store.db.execute(
+                "INSERT INTO items (id, source, content_hash, original_json, "
+                "filter_passed, processed_at) VALUES (?,?,?,?,?,?)",
+                ("abc", "test", "h1", "{}", 1, "2026-01-01T00:00:00+00:00"),
+            )
+            await store.db.commit()
             resp = await client.post(
                 "/api/v1/feedback",
                 json={"item_id": "abc", "useful": True, "comment": "useful note"},
