@@ -22,16 +22,18 @@ def _headers() -> dict:
     return {}
 
 
-def _get(path: str, params: dict | None = None) -> dict:
-    resp = httpx.get(f"{BASE_URL}{path}", params=params, headers=_headers(), timeout=30)
-    resp.raise_for_status()
-    return resp.json()
+async def _get(path: str, params: dict | None = None) -> dict:
+    async with httpx.AsyncClient(timeout=30) as client:
+        resp = await client.get(f"{BASE_URL}{path}", params=params, headers=_headers())
+        resp.raise_for_status()
+        return resp.json()
 
 
-def _post(path: str) -> dict:
-    resp = httpx.post(f"{BASE_URL}{path}", headers=_headers(), timeout=120)
-    resp.raise_for_status()
-    return resp.json()
+async def _post(path: str) -> dict:
+    async with httpx.AsyncClient(timeout=120) as client:
+        resp = await client.post(f"{BASE_URL}{path}", headers=_headers())
+        resp.raise_for_status()
+        return resp.json()
 
 
 @server.list_tools()
@@ -104,7 +106,7 @@ async def list_tools() -> list[Tool]:
 async def call_tool(name: str, arguments: dict) -> list[TextContent]:
     try:
         if name == "get_briefing":
-            data = _get("/api/v1/briefing")
+            data = await _get("/api/v1/briefing")
             if not data.get("available"):
                 return [TextContent(type="text", text=data.get("message", "暂无简报，等待首次生成。"))]
             parts = [f"# 信息简报\n\n{data.get('executive_summary', '')}"]
@@ -123,7 +125,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
         elif name == "get_digest":
             hours = arguments.get("hours", 24)
-            data = _get("/api/v1/digest", {"hours": hours})
+            data = await _get("/api/v1/digest", {"hours": hours})
             items = data.get("items", [])
             parts = [
                 f"# 信息摘要 (过去 {hours} 小时)\n\n"
@@ -145,7 +147,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
         elif name == "get_trends":
             hours = arguments.get("hours", 168)
-            data = _get("/api/v1/trends", {"hours": hours})
+            data = await _get("/api/v1/trends", {"hours": hours})
             parts = [f"# 趋势分析 (过去 {data.get('period_hours', hours)} 小时)\n"]
             parts.append(
                 f"总条目: {data.get('total_items', 0)}"
@@ -193,7 +195,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             params: dict = {"q": query, "limit": limit}
             if source:
                 params["source"] = source
-            data = _get("/api/v1/search", params)
+            data = await _get("/api/v1/search", params)
             items = data.get("items", [])
             if not items:
                 return [
@@ -214,8 +216,8 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             return [TextContent(type="text", text="\n".join(parts))]
 
         elif name == "get_status":
-            health = _get("/api/v1/health")
-            sched = _get("/api/v1/scheduler")
+            health = await _get("/api/v1/health")
+            sched = await _get("/api/v1/scheduler")
             scheduler_state = "运行中" if sched.get("is_running") else "已停止"
             text = (
                 f"# 信息雷达状态\n\n"
@@ -232,7 +234,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             return [TextContent(type="text", text=text)]
 
         elif name == "trigger_fetch":
-            data = _post("/api/v1/fetch")
+            data = await _post("/api/v1/fetch")
             return [
                 TextContent(
                     type="text",

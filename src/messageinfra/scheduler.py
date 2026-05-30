@@ -62,6 +62,19 @@ class Scheduler:
         self._running = False
         self._run_count = 0
         self._last_run_at: datetime | None = None
+        # Serialize run_once so a manual /fetch and the background loop can't
+        # interleave on the shared aiosqlite connection.
+        self._run_lock = asyncio.Lock()
+
+    def set_storage(self, storage: Storage) -> None:
+        """Rebind the scheduler AND its trend analyzer to a shared storage.
+
+        The server lifespan injects its already-opened storage; without also
+        rebinding the trend analyzer it would keep querying a second,
+        never-opened Storage and silently fail (empty trend/digest caches).
+        """
+        self._storage = storage
+        self._trend.storage = storage
 
     # ------------------------------------------------------------------
     # Public properties
@@ -130,8 +143,14 @@ class Scheduler:
     async def run_once(self) -> ProcessResponse:
         """Run a single fetch + process + store cycle.
 
-        Useful for testing or manual one-shot triggers.
+        Useful for testing or manual one-shot triggers. Serialized via a lock
+        so a manual POST /api/v1/fetch and the background loop (or concurrent
+        MCP triggers) can't interleave on the shared aiosqlite connection.
         """
+        async with self._run_lock:
+            return await self._run_once_impl()
+
+    async def _run_once_impl(self) -> ProcessResponse:
         logger.info("Scheduler run_once starting (run #%d)", self._run_count + 1)
 
         # 1. Fetch from all sources concurrently (RSS + native)

@@ -595,12 +595,15 @@ class Storage:
             archive_path = os.path.join(archive_dir, f"{base_name}_{counter}.json.gz")
             counter += 1
 
-        # Write compressed JSON
+        # Write to a temp file first; only finalize after the rows are durably
+        # deleted, so a crash can't leave a "real" archive while the rows still
+        # exist (which would re-archive the same items on the next cycle).
         data = json.dumps(items, ensure_ascii=False).encode("utf-8")
-        with gzip.open(archive_path, "wb") as f:
+        tmp_path = archive_path + ".tmp"
+        with gzip.open(tmp_path, "wb") as f:
             f.write(data)
 
-        # Delete archived rows from DB
+        # Delete archived rows and COMMIT before finalizing the archive file.
         ids = [item["id"] for item in items]
         placeholders = ",".join("?" * len(ids))
         await self.db.execute(
@@ -608,8 +611,14 @@ class Storage:
         )
         await self.db.commit()
 
-        # Reclaim space
-        await self.db.execute("VACUUM")
+        # Finalize: rename temp -> archive only after the delete committed.
+        os.replace(tmp_path, archive_path)
+
+        # Reclaim space (best-effort; VACUUM can't run inside a transaction).
+        try:
+            await self.db.execute("VACUUM")
+        except Exception as exc:
+            logger.warning("VACUUM after archive failed (non-fatal): %s", exc)
 
         file_size = os.path.getsize(archive_path)
         return {"archived": len(items), "file": archive_path, "size_bytes": file_size}

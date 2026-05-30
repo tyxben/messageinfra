@@ -120,8 +120,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         )
     await get_storage().open()
     scheduler = get_scheduler()
-    # Share the same storage instance
-    scheduler._storage = get_storage()
+    # Share the same storage instance (and rebind the trend analyzer to it)
+    scheduler.set_storage(get_storage())
     await scheduler.start()
     logger.info("Scheduler started in server lifespan")
     # Fire-and-forget cache priming so the first dashboard load is fast
