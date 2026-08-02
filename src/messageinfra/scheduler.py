@@ -37,7 +37,7 @@ from .models import (
     ProcessResponse,
     ProcessStats,
 )
-from .pipeline import Pipeline
+from .pipeline import Pipeline, run_with_provider_fallback
 from .prefilter import prefilter_items
 from .profile import profile_to_prompt
 from .sources.registry import SourceRegistry, _safe_error
@@ -893,8 +893,10 @@ class Scheduler:
                 goal_parts.append(profile_to_prompt(profile) + "\n")
             goal_parts.append("## Items\n\n" + self._format_window_items(ranked))
 
-            result = await self._pipeline.runtime.run(
+            result = await run_with_provider_fallback(
+                self._pipeline.runtime,
                 "\n".join(goal_parts),
+                self._config.extra_providers,
                 system=PERSONALIZER_AGENT_PROMPT,
                 response_format=BriefingOverview,
             )

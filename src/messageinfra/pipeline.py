@@ -1024,3 +1024,41 @@ class AsyncTaskManager:
             del self._results[k]
         for k in [k for k, (_, t) in self._errors.items() if t < cutoff]:
             del self._errors[k]
+
+
+# ---------------------------------------------------------------------------
+# Cross-provider fallback helper
+# ---------------------------------------------------------------------------
+
+# Model to use when a run is retried on a fallback provider. arcana's
+# gateway-level fallback reuses the primary's model id, which other vendors
+# reject (e.g. "MiniMax-M3" is a 400 on DeepSeek), so cross-provider
+# fallback must be retried explicitly with a compatible model.
+FALLBACK_PROVIDER_MODELS = {"deepseek": "deepseek-v4-flash"}
+
+
+async def run_with_provider_fallback(
+    runtime, goal: str, fallback_providers: dict[str, str], **kwargs
+):
+    """``runtime.run`` with explicit cross-provider fallback.
+
+    Tries the runtime's default provider first; on failure retries once per
+    registered fallback provider with ``provider=<name>`` and a
+    provider-appropriate model (see :data:`FALLBACK_PROVIDER_MODELS`; when
+    no override is known the provider's own default model is used).
+    Re-raises the last error when every provider fails.
+    """
+    try:
+        return await runtime.run(goal, **kwargs)
+    except Exception as last_error:
+        for name in fallback_providers:
+            try:
+                return await runtime.run(
+                    goal,
+                    provider=name,
+                    model=FALLBACK_PROVIDER_MODELS.get(name),
+                    **kwargs,
+                )
+            except Exception as fallback_error:  # noqa: BLE001 - try next provider
+                last_error = fallback_error
+        raise last_error

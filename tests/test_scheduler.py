@@ -1454,7 +1454,57 @@ class TestDailySummaryNarrative:
         runtime.run.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_fallback_when_llm_fails(self, tmp_db_path: str) -> None:
+    async def test_provider_fallback_retries_with_compatible_model(self, tmp_db_path: str) -> None:
+        """Primary provider failure -> explicit retry on fallback provider
+        with a provider-appropriate model (arcana's gateway fallback would
+        reuse the primary model id and get a 400)."""
+        from .conftest import FakeRunResult, build_mock_runtime
+        from messageinfra.models import BriefingOverview
+
+        runtime = build_mock_runtime()
+        runtime.run = AsyncMock(
+            side_effect=[
+                RuntimeError("minimax timed out"),
+                FakeRunResult(parsed=BriefingOverview(executive_summary="fallback 生成的早报")),
+            ]
+        )
+        scheduler = self._make_scheduler_with_runtime(tmp_db_path, runtime)
+        scheduler._config.extra_providers = {"deepseek": "sk-test"}
+
+        with (
+            patch.object(scheduler._storage, "memory_get", new_callable=AsyncMock, return_value=None),
+            patch.object(
+                scheduler._storage, "items_in_window",
+                new_callable=AsyncMock, return_value=self._window_items(),
+            ),
+        ):
+            digest = await scheduler._generate_daily_summary()
+
+        assert digest is not None
+        assert digest["executive_summary"] == "fallback 生成的早报"
+        assert runtime.run.await_count == 2
+        fallback_call = runtime.run.await_args_list[1]
+        assert fallback_call.kwargs["provider"] == "deepseek"
+        assert fallback_call.kwargs["model"] == "deepseek-v4-flash"
+
+    @pytest.mark.asyncio
+    async def test_provider_fallback_all_fail_returns_none(self, tmp_db_path: str) -> None:
+        """Every provider failing -> narrative None -> briefing copy fallback."""
+        from .conftest import build_mock_runtime
+
+        runtime = build_mock_runtime()
+        runtime.run = AsyncMock(side_effect=RuntimeError("all down"))
+        scheduler = self._make_scheduler_with_runtime(tmp_db_path, runtime)
+        scheduler._config.extra_providers = {"deepseek": "sk-test"}
+
+        with patch.object(
+            scheduler._storage, "items_in_window",
+            new_callable=AsyncMock, return_value=self._window_items(),
+        ):
+            narrative = await scheduler._generate_narrative(self._window_items())
+
+        assert narrative is None
+        assert runtime.run.await_count == 2
         """LLM failure -> fall back to copying latest_briefing."""
         import json
 
