@@ -1711,74 +1711,93 @@ class TestItemDetailEndpoint:
         assert resp.status_code == 404
         assert resp.json()["detail"] == "Item not found"
 
-    async def test_item_detail_returns_expected_keys(self, client):
-        """A found item returns 200 with the agreed snake_case contract."""
+    async def test_item_detail_returns_expected_keys(self, client, tmp_path):
+        """A found item returns 200 with the agreed snake_case contract.
+
+        Goes through the real ingestion path (``Storage.save_batch``) so the
+        test exercises what the pipeline actually persists — the previous
+        version hand-constructed a record with ``summary_long``/``entities``/
+        ``intent`` inside ``original``, which a real ``Storage`` never
+        produces (those fields live in the Analysis payload, not the
+        InfoItem), masking the data-loss bug.
+        """
         import messageinfra.server as srv
+        from messageinfra.models import (
+            Analysis,
+            Classification,
+            Credibility,
+            Entity,
+            InfoType,
+            IntegrationResult,
+            PersonalizationResult,
+            Sentiment,
+            Urgency,
+        )
+        from messageinfra.storage import Storage
 
-        record = {
-            "id": "item-1",
-            "title": "Detail Title",
-            "url": "https://example.com/a",
-            "source": "机器之心",
-            "processed_at": "2026-06-01T00:00:00+00:00",
-            "urgency": "high",
-            "topics": ["ai", "china"],
-            "summary_short": "short summary",
-            "filter_score": 0.91,
-            "credibility_score": 0.77,
-            "info_type": "news",
-            "sentiment": "positive",
-            "priority": 1,
-            "action": "must_read",
-            "opinion": "worth it",
-            "connection": "ties to your work",
-            "cluster_id": "c7",
-            "relevance_score": 0.8,
-            "original": {
-                "content": "full body text",
-                "title": "Detail Title",
-                "url": "https://example.com/a",
-                "summary_long": "a much longer summary",
-                "entities": [{"text": "Acme", "entity_type": "org"}],
-                "intent": "inform",
-            },
-        }
+        from .conftest import make_processed_item
 
-        mock_storage = AsyncMock()
-        mock_storage.open = AsyncMock()
-        mock_storage.close = AsyncMock()
-        mock_storage.get_item = AsyncMock(return_value=record)
-        mock_storage.find_by_cluster = AsyncMock(return_value=[
-            {"id": "item-1", "title": "Detail Title", "source": "机器之心", "summary": "short summary"},
-            {"id": "item-2", "title": "Sibling", "source": "量子位", "summary": "x"},
-        ])
-        srv._storage = mock_storage
+        store = Storage(str(tmp_path / "detail.db"))
+        await store.open()
+        srv._storage = store
+        try:
+            item = make_processed_item(content="full body text", score=0.91)
+            item.id = "item-1"
+            item.original.title = "Detail Title"
+            item.original.url = "https://example.com/a"
+            item.original.source = "机器之心"
+            item.processed_at = datetime(2026, 6, 1, tzinfo=timezone.utc)
+            item.classification = Classification(
+                topics=["ai", "china"], urgency=Urgency.HIGH,
+                info_type=InfoType.NEWS,
+            )
+            item.analysis = Analysis(
+                entities=[Entity(text="Acme", entity_type="org")],
+                sentiment=Sentiment.POSITIVE,
+                intent="inform",
+                summary_short="short summary",
+                summary_long="a much longer summary",
+                credibility=Credibility(score=0.77),
+            )
+            item.integration = IntegrationResult(cluster_id="c7")
+            item.personalization = PersonalizationResult(
+                relevance_score=0.8, priority=1, action="must_read",
+                opinion="worth it", connection="ties to your work",
+            )
+            sibling = make_processed_item(content="sibling body")
+            sibling.id = "item-2"
+            sibling.original.title = "Sibling"
+            sibling.original.source = "量子位"
+            sibling.integration = IntegrationResult(cluster_id="c7")
+            await store.save_batch([item, sibling])
 
-        resp = await client.get("/api/v1/item/item-1")
-        assert resp.status_code == 200
-        data = resp.json()
+            resp = await client.get("/api/v1/item/item-1")
+            assert resp.status_code == 200
+            data = resp.json()
 
-        # Core contract keys.
-        for key in (
-            "id", "title", "url", "source", "processed_at", "urgency",
-            "topics", "summary", "filter_score", "credibility_score",
-            "info_type", "sentiment", "priority", "action", "opinion",
-            "connection", "cluster_id",
-        ):
-            assert key in data, f"missing key: {key}"
+            # Core contract keys.
+            for key in (
+                "id", "title", "url", "source", "processed_at", "urgency",
+                "topics", "summary", "filter_score", "credibility_score",
+                "info_type", "sentiment", "priority", "action", "opinion",
+                "connection", "cluster_id",
+            ):
+                assert key in data, f"missing key: {key}"
 
-        assert data["id"] == "item-1"
-        assert data["topics"] == ["ai", "china"]
-        # Long summary preferred over summary_short.
-        assert data["summary"] == "a much longer summary"
-        assert data["credibility_score"] == 0.77
-        # Optional richer fields surfaced from original payload.
-        assert data["entities"] == [{"text": "Acme", "entity_type": "org"}]
-        assert data["intent"] == "inform"
-        # Cluster siblings, excluding the item itself.
-        assert "related" in data
-        related_ids = {r["id"] for r in data["related"]}
-        assert related_ids == {"item-2"}
+            assert data["id"] == "item-1"
+            assert data["topics"] == ["ai", "china"]
+            # Long summary preferred over summary_short.
+            assert data["summary"] == "a much longer summary"
+            assert data["credibility_score"] == 0.77
+            # Optional richer fields surfaced from the persisted Analysis.
+            assert data["entities"] == [{"text": "Acme", "entity_type": "org"}]
+            assert data["intent"] == "inform"
+            # Cluster siblings, excluding the item itself.
+            assert "related" in data
+            related_ids = {r["id"] for r in data["related"]}
+            assert related_ids == {"item-2"}
+        finally:
+            await store.close()
 
     async def test_item_detail_falls_back_to_short_summary(self, client):
         """When no long summary exists, summary_short is used."""

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 from messageinfra.sources.registry import (
@@ -588,6 +590,47 @@ class TestFetchConcurrentBackCompat:
 
         assert len(result) == 1
         assert result[0].content == "g"
+
+
+class TestFetchLogRedaction:
+    """Log lines must never leak API keys embedded in exception text."""
+
+    async def test_failed_fetch_log_is_redacted(self, caplog):
+        secret_error = RuntimeError(
+            "Client error '403 Forbidden' for url "
+            "'https://newsapi.org/v2/everything?q=ai&apiKey=SECRET123'"
+        )
+        bad = _FakeSource("newsapi", error=secret_error)
+
+        with caplog.at_level(logging.WARNING, logger="messageinfra.sources.registry"):
+            _items, health = await SourceRegistry.fetch_with_health([bad])
+
+        assert "SECRET123" not in caplog.text
+        assert "Failed to fetch from newsapi" in caplog.text
+        # Health payload stays redacted as before.
+        assert "SECRET123" not in health[0]["error"]
+
+    async def test_unexpected_crash_log_is_redacted(self, caplog):
+        """The 'crashed unexpectedly' path (BaseException escaping _fetch_one)
+        must scrub credentials too."""
+
+        class _CrashError(BaseException):
+            pass
+
+        class _CrashyCloseSource(_FakeSource):
+            async def close(self) -> None:
+                raise _CrashError("close failed: token=SECRET123")
+
+        bad = _CrashyCloseSource("crashy", items=[])
+
+        with caplog.at_level(logging.WARNING, logger="messageinfra.sources.registry"):
+            _items, health = await SourceRegistry.fetch_with_health([bad])
+
+        assert "crashed unexpectedly" in caplog.text
+        assert "SECRET123" not in caplog.text
+        assert "token=<redacted>" in caplog.text
+        assert health[0]["ok"] is False
+        assert "SECRET123" not in health[0]["error"]
 
 
 # ---------------------------------------------------------------------------

@@ -278,6 +278,24 @@ class TestStorageGetItem:
             # original payload parsed from original_json (the InfoItem)
             assert rec["original"]["content"] == "detail body"
             assert rec["original"]["title"] == item.original.title
+            # analysis payload parsed from analysis_json (the Analysis)
+            assert rec["analysis"]["summary_long"] == "much longer summary"
+            assert rec["analysis"]["entities"] == [
+                {"text": "Acme", "entity_type": "org"}
+            ]
+            assert rec["analysis"]["intent"] == "inform"
+
+    async def test_get_item_without_analysis_returns_empty_analysis(
+        self, tmp_db_path
+    ):
+        """Items saved before/without an Analysis yield an empty analysis dict."""
+        async with Storage(tmp_db_path) as store:
+            item = make_processed_item(content="no analysis")
+            await store.save_item(item)
+
+            rec = await store.get_item(item.id)
+            assert rec is not None
+            assert rec["analysis"] == {}
 
 
 # ---------------------------------------------------------------------------
@@ -714,6 +732,36 @@ class TestArchive:
             # Files should be different
             assert stats1["file"] != stats2["file"]
             assert "_2.json.gz" in stats2["file"]
+
+    async def test_archive_keeps_rows_when_replace_fails(
+        self, tmp_db_path, tmp_path, monkeypatch
+    ):
+        """If finalizing the archive file fails, rows must stay in the DB.
+
+        Regression test: previously the rows were deleted (and committed)
+        before ``os.replace`` ran, so a failure here meant permanent data loss
+        with only an unlisted ``.tmp`` file left behind.
+        """
+        archive_dir = str(tmp_path / "archives")
+        async with Storage(tmp_db_path) as store:
+            old_time = (datetime.now(timezone.utc) - timedelta(days=60)).isoformat()
+            item = make_processed_item(content="old item")
+            item.processed_at = datetime.fromisoformat(old_time)
+            await store.save_item(item)
+
+            def _failing_replace(src, dst):
+                raise OSError("disk full")
+
+            monkeypatch.setattr(os, "replace", _failing_replace)
+
+            with pytest.raises(OSError, match="disk full"):
+                await store.archive(retention_days=30, archive_dir=archive_dir)
+
+            # No data loss: the row is still in the DB, and no finalized
+            # archive file was left behind.
+            counts = await store.count_items()
+            assert counts["total"] == 1
+            assert await store.list_archives(archive_dir=archive_dir) == []
 
     async def test_list_archives_empty(self, tmp_db_path, tmp_path):
         """list_archives returns empty list when directory doesn't exist."""

@@ -1949,6 +1949,55 @@ class TestAsyncManualFetch:
         scheduler = Scheduler(storage_path=tmp_db_path)
         assert scheduler.manual_task_status("nope") is None
 
+    async def test_trigger_manual_error_is_sanitized(self, tmp_db_path: str) -> None:
+        """Failure records must not expose API keys embedded in exception text."""
+        scheduler = Scheduler(topics=[], storage_path=tmp_db_path)
+        with patch.object(
+            scheduler,
+            "run_once",
+            side_effect=RuntimeError(
+                "Client error '403 Forbidden' for url "
+                "'https://newsapi.org/v2/everything?q=ai&apiKey=SECRET123'"
+            ),
+        ):
+            task_id = scheduler.trigger_manual()
+            record = await self._wait_done(scheduler, task_id)
+
+        assert record["status"] == "error"
+        assert "SECRET123" not in record["error"]
+        assert "<url>" in record["error"]
+
+    async def test_manual_tasks_history_capped(self, tmp_db_path: str) -> None:
+        """_manual_tasks must not grow without bound: finished records beyond
+        MANUAL_TASK_HISTORY_LIMIT are evicted oldest-first, running ones kept."""
+        from messageinfra.scheduler import MANUAL_TASK_HISTORY_LIMIT
+
+        scheduler = Scheduler(topics=[], storage_path=tmp_db_path)
+        for i in range(MANUAL_TASK_HISTORY_LIMIT + 10):
+            scheduler._manual_tasks[f"old-{i}"] = {
+                "status": "completed",
+                "started_at": "2026-01-01T00:00:00+00:00",
+                "finished_at": "2026-01-01T00:01:00+00:00",
+                "stats": None,
+                "error": None,
+            }
+        scheduler._manual_tasks["running-1"] = {
+            "status": "running",
+            "started_at": "2026-01-02T00:00:00+00:00",
+            "finished_at": None,
+            "stats": None,
+            "error": None,
+        }
+
+        scheduler._prune_manual_tasks()
+
+        assert len(scheduler._manual_tasks) == MANUAL_TASK_HISTORY_LIMIT
+        # Oldest finished records evicted, newest kept, running never evicted.
+        assert "old-0" not in scheduler._manual_tasks
+        assert "old-9" not in scheduler._manual_tasks
+        assert f"old-{MANUAL_TASK_HISTORY_LIMIT + 9}" in scheduler._manual_tasks
+        assert "running-1" in scheduler._manual_tasks
+
     async def test_in_progress_and_stage_properties(self, tmp_db_path: str) -> None:
         scheduler = Scheduler(storage_path=tmp_db_path)
         assert scheduler.in_progress is False

@@ -17,6 +17,10 @@ from .rss import USER_AGENT as BROWSER_UA
 REDDIT_BASE = "https://www.reddit.com"
 
 
+class RedditBlockedError(SourceError):
+    """The JSON API returned 403 (typically IP-blocked from datacenters)."""
+
+
 class RedditSource(BaseHTTPSource):
     """Fetch posts from a subreddit via Reddit's public JSON API.
 
@@ -49,11 +53,9 @@ class RedditSource(BaseHTTPSource):
     async def fetch(self) -> list[InfoItem]:
         try:
             return await self._fetch_json()
-        except SourceError as e:
+        except RedditBlockedError:
             # JSON API is IP-blocked (403) from datacenters; the .rss
             # endpoint with a browser UA still works as a degraded fallback.
-            if "403" not in str(e):
-                raise
             return await self._fetch_rss()
 
     async def _fetch_json(self) -> list[InfoItem]:
@@ -109,6 +111,10 @@ class RedditSource(BaseHTTPSource):
 
             return items
 
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 403:
+                raise RedditBlockedError(f"Reddit API blocked (403): {e}") from e
+            raise SourceError(f"Reddit API failed: {e}") from e
         except httpx.HTTPError as e:
             raise SourceError(f"Reddit API failed: {e}") from e
 
@@ -116,6 +122,8 @@ class RedditSource(BaseHTTPSource):
         """Degraded fallback via the public .rss endpoint (browser UA)."""
         client = self._ensure_client()
         url = f"{REDDIT_BASE}/r/{self.subreddit}/{self.sort}/.rss?limit={self.max_items}"
+        if self.sort == "top":
+            url += f"&t={self.time_filter}"
         try:
             resp = await client.get(url, headers={"User-Agent": BROWSER_UA})
             resp.raise_for_status()

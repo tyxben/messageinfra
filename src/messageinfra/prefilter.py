@@ -89,10 +89,14 @@ def prefilter_items(
         else:
             skip.append(item)
 
-    # If we don't have enough, add some zero-score items
+    # If we don't have enough, add some zero-score items — and take them out
+    # of skip so keep/skip stay a disjoint partition of the input. (Reaching
+    # this branch means keep never hit max_items, so skip holds exactly the
+    # zero-score items in score-sorted order.)
     if len(keep) < max_items // 2:
-        remaining = [item for s, i, item in scored if s == 0]
-        keep.extend(remaining[:max_items // 2 - len(keep)])
+        extra = max_items // 2 - len(keep)
+        keep.extend(skip[:extra])
+        del skip[:extra]
 
     return keep, skip
 

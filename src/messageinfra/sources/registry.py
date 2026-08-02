@@ -35,6 +35,25 @@ from .tavily import TavilySource
 logger = logging.getLogger(__name__)
 
 
+def _safe_error(exc: BaseException) -> str:
+    """Client-safe error string with URLs/credentials redacted.
+
+    Raw exception text can embed request URLs carrying API keys
+    (NewsAPI / AlphaVantage put the key in the query string), so this
+    scrubbed form is used both for log lines and for anything surfaced
+    via the API (e.g. /api/v1/sources).
+    """
+    import re
+
+    msg = re.sub(r"https?://\S+", "<url>", str(exc))
+    msg = re.sub(
+        r"(?i)(api[_-]?key|token|secret|password)=[^\s&]+",
+        r"\1=<redacted>",
+        msg,
+    ).strip()[:200]
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+
 # ---------------------------------------------------------------------------
 # Curated RSS feeds — all free, no API key needed
 # ---------------------------------------------------------------------------
@@ -439,23 +458,7 @@ class SourceRegistry:
         and *health* is a list of per-source dicts with keys ``source``,
         ``ok``, ``count``, ``error``, and ``fetched_at`` (ISO-8601 UTC).
         """
-        import re
         from datetime import datetime, timezone
-
-        def _safe_error(exc: BaseException) -> str:
-            """Client-safe error string with URLs/credentials redacted.
-
-            Raw exception text can embed request URLs carrying API keys
-            (NewsAPI / AlphaVantage put the key in the query string), so this
-            is surfaced via /api/v1/sources only after scrubbing.
-            """
-            msg = re.sub(r"https?://\S+", "<url>", str(exc))
-            msg = re.sub(
-                r"(?i)(api[_-]?key|token|secret|password)=[^\s&]+",
-                r"\1=<redacted>",
-                msg,
-            ).strip()[:200]
-            return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
 
         async def _fetch_one(src: Source) -> tuple[list[InfoItem], dict]:
             health = {
@@ -470,7 +473,7 @@ class SourceRegistry:
                 health["count"] = len(items)
                 return items, health
             except Exception as exc:
-                logger.warning("Failed to fetch from %s: %s", src.name, exc)
+                logger.warning("Failed to fetch from %s: %s", src.name, _safe_error(exc))
                 health["ok"] = False
                 health["error"] = _safe_error(exc)
                 health["fetched_at"] = datetime.now(timezone.utc).isoformat()
@@ -480,7 +483,7 @@ class SourceRegistry:
                 try:
                     await src.close()
                 except Exception as close_exc:
-                    logger.warning("Error closing source %s: %s", src.name, close_exc)
+                    logger.warning("Error closing source %s: %s", src.name, _safe_error(close_exc))
 
         results = await asyncio.gather(
             *[_fetch_one(s) for s in sources], return_exceptions=True
@@ -491,7 +494,7 @@ class SourceRegistry:
             if isinstance(res, BaseException):
                 # _fetch_one shouldn't raise (it guards fetch + close), but keep
                 # the batch alive even if it ever does.
-                logger.warning("Source %s crashed unexpectedly: %s", src.name, res)
+                logger.warning("Source %s crashed unexpectedly: %s", src.name, _safe_error(res))
                 health_list.append({
                     "source": src.name,
                     "ok": False,

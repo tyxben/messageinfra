@@ -308,6 +308,9 @@ class Pipeline:
         feedback_examples: list[dict] | None = None,
     ) -> ProcessResponse:
         start = time.monotonic()
+        # timeout_seconds is a budget for the WHOLE process() call — every
+        # LLM stage below is bounded by the time remaining until this deadline.
+        deadline = start + self.config.timeout_seconds
 
         if not request.items:
             return ProcessResponse(
@@ -353,7 +356,16 @@ class Pipeline:
             )
 
         # Stage 1: Filter
-        filter_results = await self._filter(items, request.filter_threshold)
+        filter_results = await self._await_stage(
+            self._filter(items, request.filter_threshold), deadline, "filter",
+        )
+        if filter_results is None:
+            # Filter stage blew the time budget — pass everything through,
+            # same fallback as a failed chunk inside _filter.
+            filter_results = [
+                FilterResult(passed=True, score=0.5, reason="fallback: filter stage timed out")
+                for _ in items
+            ]
 
         passed_items: list[tuple[int, InfoItem]] = []
         processed: list[ProcessedItem] = []
@@ -366,7 +378,7 @@ class Pipeline:
 
         # Stage 2: ALL remaining agents in parallel
         # Classify, Summarize, Credibility, Integrate are independent — run them all at once
-        if passed_items and self._has_budget():
+        if passed_items and self._has_budget() and self._time_remaining(deadline) > 0:
             passed_only = [item for _, item in passed_items]
             filter_ctx = self._build_filter_context(filter_results, items)
 
@@ -376,17 +388,17 @@ class Pipeline:
             if not request.skip_analysis:
                 parallel_tasks["analyze"] = self._analyze(passed_only, context=filter_ctx)
             if not request.skip_integration:
-                parallel_tasks["integrate"] = self._integrate(passed_only)
+                parallel_tasks["integrate"] = self._integrate(
+                    passed_only,
+                    item_ids=[processed[idx].id for idx, _ in passed_items],
+                )
 
             task_names = list(parallel_tasks.keys())
-            try:
-                results = await asyncio.wait_for(
-                    asyncio.gather(*parallel_tasks.values(), return_exceptions=True),
-                    timeout=self.config.timeout_seconds,
-                )
-            except asyncio.TimeoutError:
-                logger.warning("Pipeline parallel stage timed out after %ds", self.config.timeout_seconds)
-                results = [None] * len(parallel_tasks)
+            gathered = await self._await_stage(
+                asyncio.gather(*parallel_tasks.values(), return_exceptions=True),
+                deadline, "parallel",
+            )
+            results = gathered if gathered is not None else [None] * len(parallel_tasks)
             result_map = {
                 name: (r if r is not None and not isinstance(r, Exception) else None)
                 for name, r in zip(task_names, results)
@@ -411,14 +423,20 @@ class Pipeline:
             and not request.skip_personalization
             and self.profile is not None
             and self._has_budget()
+            and self._time_remaining(deadline) > 0
         ):
-            personalizations, briefing = await self._personalize(
-                [processed[idx] for idx, _ in passed_items],
-                feedback_examples=feedback_examples,
+            personalized = await self._await_stage(
+                self._personalize(
+                    [processed[idx] for idx, _ in passed_items],
+                    feedback_examples=feedback_examples,
+                ),
+                deadline, "personalize",
             )
-            for j, (proc_idx, _) in enumerate(passed_items):
-                if personalizations and j < len(personalizations):
-                    processed[proc_idx].personalization = personalizations[j]
+            if personalized is not None:
+                personalizations, briefing = personalized
+                for j, (proc_idx, _) in enumerate(passed_items):
+                    if personalizations and j < len(personalizations):
+                        processed[proc_idx].personalization = personalizations[j]
 
         # Security alerts: deterministic extraction from pipeline results,
         # attached after the (possibly LLM-merged) briefing is final.
@@ -454,6 +472,38 @@ class Pipeline:
             logger.warning("Budget exhausted ($%.4f remaining), skipping stage", remaining)
             return False
         return True
+
+    @staticmethod
+    def _time_remaining(deadline: float) -> float:
+        """Seconds left in the process-wide time budget."""
+        return deadline - time.monotonic()
+
+    async def _await_stage(self, awaitable, deadline: float, stage: str):
+        """Await one pipeline stage bounded by the remaining process-wide budget.
+
+        timeout_seconds covers the whole process() call, so each stage only
+        gets the time left until *deadline*.  On timeout (or an already
+        exhausted budget) the stage is cancelled/skipped and None is returned
+        so the pipeline degrades to partial results — the same style the
+        parallel stage previously used for its own timeout.
+        """
+        remaining = self._time_remaining(deadline)
+        if remaining <= 0:
+            logger.warning(
+                "Pipeline stage %s skipped: %ds time budget already exhausted",
+                stage, self.config.timeout_seconds,
+            )
+            if asyncio.iscoroutine(awaitable):
+                awaitable.close()
+            return None
+        try:
+            return await asyncio.wait_for(awaitable, timeout=remaining)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Pipeline stage %s timed out (%.1fs left of %ds budget)",
+                stage, remaining, self.config.timeout_seconds,
+            )
+            return None
 
     @staticmethod
     def _build_filter_context(filter_results: list[FilterResult], items: list[InfoItem]) -> str:
@@ -635,8 +685,17 @@ class Pipeline:
                 ))
         return all_analyses
 
-    async def _integrate(self, items: list[InfoItem]) -> list[IntegrationResult]:
-        """Integration needs full item list for clustering — no batching, single call."""
+    async def _integrate(
+        self,
+        items: list[InfoItem],
+        item_ids: list[str],
+    ) -> list[IntegrationResult]:
+        """Integration needs full item list for clustering — no batching, single call.
+
+        *item_ids* carries the real ProcessedItem.id for each entry in *items*
+        so cluster membership can be reported as item IDs (not list indices)
+        that API callers can actually look up.
+        """
         items_text = self._enrich_items_text(items)
         goal = f"Integrate the following {len(items)} information items.\n\n{items_text}"
         try:
@@ -652,7 +711,11 @@ class Pipeline:
                     if 0 <= idx < len(items):
                         integrations[idx] = IntegrationResult(
                             cluster_id=cluster.cluster_id,
-                            related_item_ids=[str(j) for j in cluster.item_indices if j != idx],
+                            related_item_ids=[
+                                item_ids[j]
+                                for j in cluster.item_indices
+                                if j != idx and 0 <= j < len(item_ids)
+                            ],
                             unified_summary=cluster.unified_summary,
                         )
             return integrations

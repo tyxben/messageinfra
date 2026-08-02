@@ -40,7 +40,7 @@ from .models import (
 from .pipeline import Pipeline
 from .prefilter import prefilter_items
 from .profile import profile_to_prompt
-from .sources.registry import SourceRegistry
+from .sources.registry import SourceRegistry, _safe_error
 from .storage import Storage
 from .trend import TrendAnalyzer
 
@@ -53,6 +53,10 @@ BEIJING_TIMEZONE = timezone(timedelta(hours=8), name="Asia/Shanghai")
 DAILY_SUMMARY_ITEM_LIMIT = 25
 # Polite delay (seconds) before each Semantic Scholar recommendations call.
 S2_POLITE_DELAY = 1.0
+# Cap on async manual-fetch task records kept in memory; oldest finished
+# records are evicted beyond this so long-running processes don't grow
+# _manual_tasks without bound.
+MANUAL_TASK_HISTORY_LIMIT = 50
 S2_RECOMMENDATIONS_URL = (
     "https://api.semanticscholar.org/recommendations/v1/papers/forpaper/ARXIV:{arxiv_id}"
 )
@@ -199,6 +203,7 @@ class Scheduler:
             "error": None,
         }
         self._manual_tasks[task_id] = record
+        self._prune_manual_tasks()
 
         async def _run() -> None:
             try:
@@ -212,12 +217,30 @@ class Scheduler:
             except Exception as exc:  # noqa: BLE001 — surfaced via status endpoint
                 logger.exception("Async manual fetch %s failed", task_id)
                 record["status"] = "error"
-                record["error"] = str(exc)
+                # Raw exception text can embed request URLs carrying API
+                # keys — scrub before exposing it via the status endpoint.
+                record["error"] = _safe_error(exc)
             finally:
                 record["finished_at"] = datetime.now(timezone.utc).isoformat()
 
         asyncio.create_task(_run())
         return task_id
+
+    def _prune_manual_tasks(self) -> None:
+        """Evict oldest finished records beyond MANUAL_TASK_HISTORY_LIMIT.
+
+        Running records are never evicted (they are still queryable);
+        dict insertion order doubles as oldest-first ordering.
+        """
+        excess = len(self._manual_tasks) - MANUAL_TASK_HISTORY_LIMIT
+        if excess <= 0:
+            return
+        for tid, rec in list(self._manual_tasks.items()):
+            if excess <= 0:
+                break
+            if rec["status"] != "running":
+                del self._manual_tasks[tid]
+                excess -= 1
 
     def manual_task_status(self, task_id: str) -> dict[str, Any] | None:
         """Return the status record for a manual fetch task, or None."""

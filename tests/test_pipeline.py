@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -320,6 +321,103 @@ class TestPipelineFallbacks:
         # Filter fallback passes everything through
         assert resp.stats.filtered_in == 1
         assert resp.status == "completed"
+
+
+# ---------------------------------------------------------------------------
+# Pipeline.process — related_item_ids must be real item IDs
+# ---------------------------------------------------------------------------
+
+
+class TestIntegrationRelatedIds:
+    async def test_related_item_ids_are_processed_item_ids(self):
+        """Cluster related_item_ids must be ProcessedItem.id values that API
+        callers can look up — not positional indices like "0"/"1"."""
+        items = [make_item(content=f"cluster item {i}") for i in range(3)]
+        runtime = build_mock_runtime(
+            filter_output=make_filter_output(3, passed=True),
+            classify_output=make_classify_output(3),
+            analyze_output=make_analyze_output(3),
+            integrate_output=make_integrate_output(3),
+        )
+        p = _pipeline_with_mock(runtime)
+        resp = await p.process(ProcessRequest(items=items))
+
+        all_ids = {r.id for r in resp.results}
+        for r in resp.results:
+            assert r.integration is not None
+            assert r.integration.cluster_id == "cluster-0"
+            assert set(r.integration.related_item_ids) == all_ids - {r.id}
+            assert all(len(rid) == 12 for rid in r.integration.related_item_ids)
+
+
+# ---------------------------------------------------------------------------
+# Pipeline.process — timeout_seconds covers the whole process() call
+# ---------------------------------------------------------------------------
+
+
+class TestProcessGlobalTimeout:
+    async def test_timeout_covers_filter_stage(self):
+        """A stuck filter stage is bounded by timeout_seconds instead of
+        hanging the whole process() call."""
+        cfg = Config(timeout_seconds=1)
+        runtime = AsyncMock()
+        runtime.budget_remaining_usd = None
+
+        async def _stuck(*args, **kwargs):
+            await asyncio.sleep(30)
+
+        runtime.run_batch = AsyncMock(side_effect=_stuck)
+        runtime.run = AsyncMock(side_effect=_stuck)
+        p = _pipeline_with_mock(runtime)
+        p.config = cfg
+
+        start = time.monotonic()
+        resp = await p.process(ProcessRequest(items=[make_item()]))
+        elapsed = time.monotonic() - start
+
+        assert elapsed < 10  # bounded by timeout_seconds, not the 30s sleep
+        assert resp.status == "completed"
+        # Filter times out → same pass-through fallback as a failed chunk;
+        # later LLM stages are skipped because the time budget is exhausted.
+        assert resp.results[0].filter_result.passed is True
+        assert resp.results[0].filter_result.score == 0.5
+        assert "timed out" in resp.results[0].filter_result.reason
+        assert resp.results[0].classification is None
+
+    async def test_timeout_covers_personalize_stage(self):
+        """A stuck personalizer is also bounded by the process-wide budget;
+        earlier stage results are kept."""
+        cfg = Config(timeout_seconds=1)
+        runtime = build_mock_runtime(
+            filter_output=make_filter_output(1, passed=True),
+            classify_output=make_classify_output(1),
+            analyze_output=make_analyze_output(1),
+            integrate_output=make_integrate_output(1),
+        )
+        original_batch = runtime.run_batch.side_effect
+
+        async def _slow_personalize(tasks, *, concurrency=5):
+            if any(t.get("response_format") is PersonalizeOutput for t in tasks):
+                await asyncio.sleep(30)
+            return await original_batch(tasks, concurrency=concurrency)
+
+        runtime.run_batch = AsyncMock(side_effect=_slow_personalize)
+        p = _pipeline_with_mock(runtime)
+        p.config = cfg
+        p._profile = UserProfile(
+            name="Reader", interests=[{"topic": "agents", "weight": 0.9}],
+        )
+
+        start = time.monotonic()
+        resp = await p.process(ProcessRequest(items=[make_item()], skip_prefilter=True))
+        elapsed = time.monotonic() - start
+
+        assert elapsed < 10
+        assert resp.status == "completed"
+        # Earlier stages completed; only personalization was cut off.
+        assert resp.results[0].classification is not None
+        assert resp.results[0].personalization is None
+        assert resp.briefing is None
 
 
 # ---------------------------------------------------------------------------

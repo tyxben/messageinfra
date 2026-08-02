@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS items (
     action TEXT DEFAULT 'skim',
     opinion TEXT DEFAULT '',
     connection TEXT DEFAULT '',
+    analysis_json TEXT DEFAULT '',
     processed_at TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -104,6 +105,7 @@ _MIGRATIONS = [
     "ALTER TABLE items ADD COLUMN connection TEXT DEFAULT ''",
     "ALTER TABLE items ADD COLUMN url TEXT DEFAULT ''",
     "ALTER TABLE items ADD COLUMN credibility_score REAL DEFAULT 0.5",
+    "ALTER TABLE items ADD COLUMN analysis_json TEXT DEFAULT ''",
 ]
 
 
@@ -243,6 +245,7 @@ class Storage:
             p.action if p else "skim",
             p.opinion if p else "",
             p.connection if p else "",
+            item.analysis.model_dump_json() if item.analysis else "",
             item.processed_at.isoformat(),
         )
 
@@ -251,8 +254,8 @@ class Storage:
          filter_passed, filter_score, topics_json, urgency, info_type,
          sentiment, summary_short, cluster_id, credibility_score,
          relevance_score, priority, action, opinion, connection,
-         processed_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+         analysis_json, processed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
 
     async def save_item(self, item: ProcessedItem) -> None:
         """Save a processed item."""
@@ -310,7 +313,9 @@ class Storage:
         Selects the row from ``items`` and parses its JSON-encoded columns.
         ``original_json`` holds the source :class:`InfoItem` payload (content,
         title, url, metadata, …), exposed under the ``original`` key so callers
-        can recover the raw content/metadata.  The flat columns carry the
+        can recover the raw content/metadata.  ``analysis_json`` holds the
+        :class:`Analysis` payload (summary_long, entities, intent, …), exposed
+        under the ``analysis`` key.  The flat columns carry the
         processed fields (urgency, scores, summary_short, action, …).
         """
         if not item_id:
@@ -341,6 +346,17 @@ class Storage:
             except (json.JSONDecodeError, TypeError):
                 original = {}
         record["original"] = original
+
+        analysis: dict[str, Any] = {}
+        raw_analysis = record.get("analysis_json")
+        if raw_analysis:
+            try:
+                parsed = json.loads(raw_analysis)
+                if isinstance(parsed, dict):
+                    analysis = parsed
+            except (json.JSONDecodeError, TypeError):
+                analysis = {}
+        record["analysis"] = analysis
 
         return record
 
@@ -647,24 +663,28 @@ class Storage:
             archive_path = os.path.join(archive_dir, f"{base_name}_{counter}.json.gz")
             counter += 1
 
-        # Write to a temp file first; only finalize after the rows are durably
-        # deleted, so a crash can't leave a "real" archive while the rows still
-        # exist (which would re-archive the same items on the next cycle).
+        # Write to a temp file first, then atomically rename it into place
+        # BEFORE touching the database.  If os.replace fails or the process
+        # crashes here, the rows are still in the DB and nothing is lost.
         data = json.dumps(items, ensure_ascii=False).encode("utf-8")
         tmp_path = archive_path + ".tmp"
         with gzip.open(tmp_path, "wb") as f:
             f.write(data)
 
-        # Delete archived rows and COMMIT before finalizing the archive file.
+        # Finalize the archive file first: once this rename succeeds the data
+        # is durably stored outside the DB.
+        os.replace(tmp_path, archive_path)
+
+        # Only now delete the archived rows and commit.  A crash between the
+        # rename and this commit leaves the items in both the archive and the
+        # DB — the next archive cycle will simply re-archive them (restore
+        # dedups via INSERT OR IGNORE), which is recoverable, unlike data loss.
         ids = [item["id"] for item in items]
         placeholders = ",".join("?" * len(ids))
         await self.db.execute(
             f"DELETE FROM items WHERE id IN ({placeholders})", ids,
         )
         await self.db.commit()
-
-        # Finalize: rename temp -> archive only after the delete committed.
-        os.replace(tmp_path, archive_path)
 
         # Reclaim space (best-effort; VACUUM can't run inside a transaction).
         try:

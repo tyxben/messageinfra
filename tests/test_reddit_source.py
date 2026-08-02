@@ -334,3 +334,32 @@ class TestRedditRssFallback:
         items = await src.fetch()
         assert items[0].source == "reddit:r/mcp/hot"
         await src.close()
+
+    @respx.mock
+    async def test_top_fallback_rss_includes_time_filter(self):
+        """sort=top must carry its time range (t=...) into the .rss fallback,
+        otherwise the degraded path silently returns the wrong window."""
+        respx.get(f"{REDDIT_BASE}/r/programming/top.json").mock(
+            return_value=httpx.Response(403, text="Blocked")
+        )
+        rss_route = respx.get(f"{REDDIT_BASE}/r/programming/top/.rss").mock(
+            return_value=httpx.Response(200, text=SAMPLE_REDDIT_RSS)
+        )
+        src = RedditSource(subreddit="programming", sort="top", time_filter="week")
+        items = await src.fetch()
+        assert len(items) == 2
+        request = rss_route.calls[0].request
+        assert "t=week" in str(request.url)
+        await src.close()
+
+    @respx.mock
+    async def test_403_detection_uses_status_code_not_message(self):
+        """A non-403 error whose message merely mentions '403' must NOT
+        trigger the degraded RSS fallback."""
+        respx.get(f"{REDDIT_BASE}/r/programming/hot.json").mock(
+            return_value=httpx.Response(500, text="upstream returned 403 from origin")
+        )
+        src = RedditSource(subreddit="programming", sort="hot")
+        with pytest.raises(SourceError, match="Reddit API failed"):
+            await src.fetch()
+        await src.close()

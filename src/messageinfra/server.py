@@ -676,11 +676,13 @@ async def get_item(item_id: str) -> dict:
         raise HTTPException(status_code=404, detail="Item not found")
 
     original = record.get("original") or {}
+    analysis = record.get("analysis") or {}
 
-    # Prefer a long/full summary when one was persisted in the original
-    # payload; otherwise fall back to the short summary column.
+    # Prefer the persisted Analysis payload (summary_long lives there); fall
+    # back to the original payload for legacy rows, then to summary_short.
     summary = (
-        original.get("summary_long")
+        analysis.get("summary_long")
+        or original.get("summary_long")
         or original.get("summary")
         or record.get("summary_short")
         or ""
@@ -707,11 +709,12 @@ async def get_item(item_id: str) -> dict:
         "relevance_score": record.get("relevance_score"),
     }
 
-    # Optional richer fields — only surfaced when present in the stored payload.
-    entities = original.get("entities")
+    # Optional richer fields — surfaced from the persisted Analysis payload
+    # (fall back to the original payload for legacy rows).
+    entities = analysis.get("entities") or original.get("entities")
     if isinstance(entities, list):
         detail["entities"] = entities
-    intent = original.get("intent")
+    intent = analysis.get("intent") or original.get("intent")
     if intent:
         detail["intent"] = intent
     reason = original.get("reason") or original.get("recommendation")

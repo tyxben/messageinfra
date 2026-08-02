@@ -64,6 +64,24 @@ class TestPrefilterItems:
         assert keep == []
         assert skip == []
 
+    def test_backfilled_items_not_also_in_skip(self):
+        """Zero-score items backfilled into keep must be removed from skip —
+        keep/skip are a disjoint partition of the input."""
+        profile = UserProfile(interests=[{"topic": "agents", "weight": 1.0}])
+        items = [
+            InfoItem(source="test", content="agents everywhere", title="i0"),
+            InfoItem(source="test", content="cooking recipe", title="i1"),
+            InfoItem(source="test", content="football results", title="i2"),
+            InfoItem(source="test", content="weather forecast", title="i3"),
+        ]
+        keep, skip = prefilter_items(items, profile, max_items=4)
+        # 1 keyword-scored item + 1 backfilled zero-score item
+        assert [i.title for i in keep] == ["i0", "i1"]
+        assert [i.title for i in skip] == ["i2", "i3"]
+        keep_ids = {id(i) for i in keep}
+        assert all(id(i) not in keep_ids for i in skip)
+        assert len(keep) + len(skip) == len(items)
+
 
 class TestDedupItems:
     def test_removes_exact_duplicates(self):
