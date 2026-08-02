@@ -948,3 +948,21 @@ class TestFixParseError:
         from messageinfra.pipeline import _fix_parse_error
 
         assert _fix_parse_error("not json at all", ValueError("boom")) is None
+
+    def test_think_blocks_stripped_before_extraction(self) -> None:
+        """Reasoning-model <think> output must not confuse JSON extraction."""
+        from messageinfra.pipeline import _fix_parse_error
+
+        raw = (
+            "<think>Let me analyze. The schema looks like {\"foo\": 1} but "
+            "nested {{ braces }} here should be ignored entirely...</think>"
+            '{"executive_summary": "真正的答案", "must_read": []}'
+        )
+        data = _fix_parse_error(raw, ValueError("boom"))
+        assert data is not None
+        assert data["executive_summary"] == "真正的答案"
+
+    def test_unclosed_think_block_returns_none_or_prior_json(self) -> None:
+        from messageinfra.pipeline import _fix_parse_error
+
+        assert _fix_parse_error("<think>truncated reasoning...", ValueError("boom")) is None

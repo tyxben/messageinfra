@@ -83,6 +83,14 @@ def _fix_parse_error(raw: str, error: Exception):
         return None
     cleaned = raw.strip()
 
+    # Strip reasoning-model <think> blocks (MiniMax-M3 emits ~20K chars of
+    # thinking before the JSON — the braces inside would confuse extraction)
+    cleaned = re.sub(r"<think>.*?</think>", " ", cleaned, flags=re.DOTALL)
+    # Unclosed <think> (truncated response) — nothing usable after it
+    think_start = cleaned.find("<think>")
+    if think_start != -1:
+        cleaned = cleaned[:think_start]
+
     # Strip markdown code blocks
     if cleaned.startswith("```"):
         lines = cleaned.split("\n")
