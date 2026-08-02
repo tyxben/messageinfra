@@ -1380,12 +1380,58 @@ class TestDailySummary:
         assert digest["items_count"] == 0
 
 
+MINIMAX_CHAT_URL = "https://api.minimaxi.com/v1/chat/completions"
+DEEPSEEK_CHAT_URL = "https://api.deepseek.com/v1/chat/completions"
+
+
+def _briefing_payload(**overrides) -> dict:
+    payload = {
+        "executive_summary": "LLM 生成的早报",
+        "must_read": [
+            {
+                "title": "Paper A",
+                "url": "https://arxiv.org/abs/2401.12345",
+                "source": "arxiv",
+                "why": "与当前工作直接相关",
+                "urgency": "high",
+            }
+        ],
+        "key_trends": ["agent 框架升温"],
+        "action_items": ["读 Paper A"],
+        "skip_summary": "跳过 1 条",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _chat_response(payload: dict):
+    import httpx
+    import json as _json
+
+    return httpx.Response(
+        200,
+        json={
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": _json.dumps(payload, ensure_ascii=False),
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+    )
+
+
 class TestDailySummaryNarrative:
     """Tests for the dynamic LLM narrative in the daily summary."""
 
-    def _make_scheduler_with_runtime(self, tmp_db_path: str, runtime) -> Scheduler:
+    def _make_scheduler(self, tmp_db_path: str) -> Scheduler:
         scheduler = Scheduler(storage_path=tmp_db_path)
-        scheduler._narrative_rt = runtime
+        scheduler._config.provider.name = "minimax"
+        scheduler._config.provider.api_key = "test-minimax-key"
+        scheduler._config.provider.model = "MiniMax-M3"
         return scheduler
 
     def _window_items(self) -> list[dict]:
@@ -1417,21 +1463,11 @@ class TestDailySummaryNarrative:
     @pytest.mark.asyncio
     async def test_dynamic_narrative_from_window(self, tmp_db_path: str) -> None:
         """Window items -> fresh LLM narrative lands in the digest payload."""
-        from .conftest import FakeRunResult, build_mock_runtime
-        from messageinfra.models import BriefingOverview, MustReadItem
+        import json as _json
 
-        runtime = build_mock_runtime()
-        runtime.run = AsyncMock(return_value=FakeRunResult(parsed=BriefingOverview(
-            executive_summary="LLM 生成的早报",
-            must_read=[MustReadItem(
-                title="Paper A", url="https://arxiv.org/abs/2401.12345",
-                source="arxiv", why="与当前工作直接相关", urgency="high",
-            )],
-            key_trends=["agent 框架升温"],
-            action_items=["读 Paper A"],
-            skip_summary="跳过 1 条",
-        )))
-        scheduler = self._make_scheduler_with_runtime(tmp_db_path, runtime)
+        import respx
+
+        scheduler = self._make_scheduler(tmp_db_path)
 
         with (
             patch.object(scheduler._storage, "memory_get", new_callable=AsyncMock, return_value=None),
@@ -1439,9 +1475,16 @@ class TestDailySummaryNarrative:
                 scheduler._storage, "items_in_window",
                 new_callable=AsyncMock, return_value=self._window_items(),
             ),
+            respx.mock,
         ):
+            route = respx.post(MINIMAX_CHAT_URL).mock(
+                return_value=_chat_response(_briefing_payload())
+            )
             digest = await scheduler._generate_daily_summary()
 
+        assert route.called
+        body = _json.loads(route.calls[0].request.content)
+        assert body["model"] == "MiniMax-M3"
         assert digest is not None
         assert digest["executive_summary"] == "LLM 生成的早报"
         assert digest["key_trends"] == ["agent 框架升温"]
@@ -1451,24 +1494,16 @@ class TestDailySummaryNarrative:
         # Stats still aggregated from the window
         assert digest["items_count"] == 2
         assert digest["stats"]["by_urgency"] == {"high": 1, "low": 1}
-        runtime.run.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_provider_fallback_retries_with_compatible_model(self, tmp_db_path: str) -> None:
-        """Primary provider failure -> explicit retry on fallback provider
-        with a provider-appropriate model (arcana's gateway fallback would
-        reuse the primary model id and get a 400)."""
-        from .conftest import FakeRunResult, build_mock_runtime
-        from messageinfra.models import BriefingOverview
+    async def test_provider_fallback_on_primary_failure(self, tmp_db_path: str) -> None:
+        """Primary provider failure -> fallback provider with its own model."""
+        import json as _json
 
-        runtime = build_mock_runtime()
-        runtime.run = AsyncMock(
-            side_effect=[
-                RuntimeError("minimax timed out"),
-                FakeRunResult(parsed=BriefingOverview(executive_summary="fallback 生成的早报")),
-            ]
-        )
-        scheduler = self._make_scheduler_with_runtime(tmp_db_path, runtime)
+        import httpx
+        import respx
+
+        scheduler = self._make_scheduler(tmp_db_path)
         scheduler._config.extra_providers = {"deepseek": "sk-test"}
 
         with (
@@ -1477,31 +1512,31 @@ class TestDailySummaryNarrative:
                 scheduler._storage, "items_in_window",
                 new_callable=AsyncMock, return_value=self._window_items(),
             ),
+            respx.mock,
         ):
+            minimax_route = respx.post(MINIMAX_CHAT_URL).mock(
+                return_value=httpx.Response(500, json={"error": "boom"})
+            )
+            deepseek_route = respx.post(DEEPSEEK_CHAT_URL).mock(
+                return_value=_chat_response(
+                    _briefing_payload(executive_summary="fallback 生成的早报")
+                )
+            )
             digest = await scheduler._generate_daily_summary()
 
-        assert digest is not None
+        assert minimax_route.called
+        assert deepseek_route.called
+        body = _json.loads(deepseek_route.calls[0].request.content)
+        assert body["model"] == "deepseek-v4-flash"
         assert digest["executive_summary"] == "fallback 生成的早报"
-        assert runtime.run.await_count == 2
-        fallback_call = runtime.run.await_args_list[1]
-        assert fallback_call.kwargs["provider"] == "deepseek"
-        assert fallback_call.kwargs["model"] == "deepseek-v4-flash"
 
     @pytest.mark.asyncio
     async def test_provider_fallback_on_unusable_result(self, tmp_db_path: str) -> None:
-        """Primary completes but fails structured parsing (e.g. reasoning
-        model <think> output) -> fallback provider is tried too."""
-        from .conftest import FakeRunResult, build_mock_runtime
-        from messageinfra.models import BriefingOverview
+        """Primary answers with non-JSON (e.g. <think> text) -> fallback tried."""
+        import httpx
+        import respx
 
-        runtime = build_mock_runtime()
-        runtime.run = AsyncMock(
-            side_effect=[
-                FakeRunResult(parsed=None, success=False, output="<think>..."),
-                FakeRunResult(parsed=BriefingOverview(executive_summary="fallback 早报")),
-            ]
-        )
-        scheduler = self._make_scheduler_with_runtime(tmp_db_path, runtime)
+        scheduler = self._make_scheduler(tmp_db_path)
         scheduler._config.extra_providers = {"deepseek": "sk-test"}
 
         with (
@@ -1510,40 +1545,57 @@ class TestDailySummaryNarrative:
                 scheduler._storage, "items_in_window",
                 new_callable=AsyncMock, return_value=self._window_items(),
             ),
+            respx.mock,
         ):
+            respx.post(MINIMAX_CHAT_URL).mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {"message": {"role": "assistant", "content": "<think>thinking..."}}
+                        ]
+                    },
+                )
+            )
+            deepseek_route = respx.post(DEEPSEEK_CHAT_URL).mock(
+                return_value=_chat_response(
+                    _briefing_payload(executive_summary="fallback 早报")
+                )
+            )
             digest = await scheduler._generate_daily_summary()
 
-        assert digest is not None
+        assert deepseek_route.called
         assert digest["executive_summary"] == "fallback 早报"
-        assert runtime.run.await_count == 2
-        assert runtime.run.await_args_list[1].kwargs["provider"] == "deepseek"
 
     @pytest.mark.asyncio
-    async def test_provider_fallback_all_fail_returns_none(self, tmp_db_path: str) -> None:
-        """Every provider failing -> narrative None -> briefing copy fallback."""
-        from .conftest import build_mock_runtime
+    async def test_all_providers_fail_returns_none(self, tmp_db_path: str) -> None:
+        """Every provider failing -> narrative None."""
+        import httpx
+        import respx
 
-        runtime = build_mock_runtime()
-        runtime.run = AsyncMock(side_effect=RuntimeError("all down"))
-        scheduler = self._make_scheduler_with_runtime(tmp_db_path, runtime)
+        scheduler = self._make_scheduler(tmp_db_path)
         scheduler._config.extra_providers = {"deepseek": "sk-test"}
 
-        with patch.object(
-            scheduler._storage, "items_in_window",
-            new_callable=AsyncMock, return_value=self._window_items(),
-        ):
+        with respx.mock:
+            respx.post(MINIMAX_CHAT_URL).mock(
+                return_value=httpx.Response(500, json={"error": "boom"})
+            )
+            respx.post(DEEPSEEK_CHAT_URL).mock(
+                return_value=httpx.Response(500, json={"error": "boom"})
+            )
             narrative = await scheduler._generate_narrative(self._window_items())
 
         assert narrative is None
-        assert runtime.run.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_fallback_when_llm_fails(self, tmp_db_path: str) -> None:
         """LLM failure -> fall back to copying latest_briefing."""
         import json
 
-        from .conftest import build_mock_runtime
+        import httpx
+        import respx
 
-        runtime = build_mock_runtime()
-        runtime.run = AsyncMock(side_effect=RuntimeError("llm down"))
-        scheduler = self._make_scheduler_with_runtime(tmp_db_path, runtime)
+        scheduler = self._make_scheduler(tmp_db_path)
 
         briefing_json = json.dumps({
             "executive_summary": "old briefing",
@@ -1560,7 +1612,11 @@ class TestDailySummaryNarrative:
                 scheduler._storage, "items_in_window",
                 new_callable=AsyncMock, return_value=self._window_items(),
             ),
+            respx.mock,
         ):
+            respx.post(MINIMAX_CHAT_URL).mock(
+                return_value=httpx.Response(500, json={"error": "boom"})
+            )
             digest = await scheduler._generate_daily_summary()
 
         assert digest is not None
@@ -1574,9 +1630,9 @@ class TestDailySummaryNarrative:
         """Empty window -> no LLM call, latest_briefing fallback still works."""
         import json
 
-        scheduler = Scheduler(storage_path=tmp_db_path)
-        mock_runtime = MagicMock()
-        scheduler._pipeline._runtime = mock_runtime
+        import respx
+
+        scheduler = self._make_scheduler(tmp_db_path)
 
         briefing_json = json.dumps({"executive_summary": "briefing copy"})
 
@@ -1589,32 +1645,39 @@ class TestDailySummaryNarrative:
                 scheduler._storage, "items_in_window",
                 new_callable=AsyncMock, return_value=[],
             ),
+            respx.mock(assert_all_called=False) as mock_router,
         ):
             digest = await scheduler._generate_daily_summary()
 
         assert digest is not None
         assert digest["executive_summary"] == "briefing copy"
         assert digest["items_count"] == 0
-        mock_runtime.run.assert_not_called()
+        assert not mock_router.calls
 
 
 class TestDailySummaryRelatedPapers:
     """Tests for Semantic Scholar related-paper enrichment on must_read."""
 
     def _make_scheduler(self, tmp_db_path: str, must_read_url: str) -> Scheduler:
-        from .conftest import FakeRunResult, build_mock_runtime
-        from messageinfra.models import BriefingOverview, MustReadItem
-
-        runtime = build_mock_runtime()
-        runtime.run = AsyncMock(return_value=FakeRunResult(parsed=BriefingOverview(
-            executive_summary="摘要",
-            must_read=[MustReadItem(
-                title="Paper A", url=must_read_url, source="arxiv", why="必读",
-            )],
-        )))
         scheduler = Scheduler(storage_path=tmp_db_path)
-        scheduler._narrative_rt = runtime
+        scheduler._config.provider.name = "minimax"
+        scheduler._config.provider.api_key = "test-minimax-key"
+        scheduler._config.provider.model = "MiniMax-M3"
+        self._must_read_url = must_read_url
         return scheduler
+
+    def _narrative_payload(self) -> dict:
+        return _briefing_payload(
+            executive_summary="摘要",
+            must_read=[
+                {
+                    "title": "Paper A",
+                    "url": self._must_read_url,
+                    "source": "arxiv",
+                    "why": "必读",
+                }
+            ],
+        )
 
     def _window_items(self) -> list[dict]:
         return [
@@ -1648,6 +1711,9 @@ class TestDailySummaryRelatedPapers:
             patch("messageinfra.scheduler.S2_POLITE_DELAY", 0),
             respx.mock,
         ):
+            respx.post(MINIMAX_CHAT_URL).mock(
+                return_value=_chat_response(self._narrative_payload())
+            )
             route = respx.get(
                 "https://api.semanticscholar.org/recommendations/v1/papers/forpaper/ARXIV:2401.12345"
             ).mock(return_value=httpx.Response(200, json={
@@ -1686,6 +1752,9 @@ class TestDailySummaryRelatedPapers:
             patch("messageinfra.scheduler.S2_POLITE_DELAY", 0),
             respx.mock,
         ):
+            respx.post(MINIMAX_CHAT_URL).mock(
+                return_value=_chat_response(self._narrative_payload())
+            )
             respx.get(
                 "https://api.semanticscholar.org/recommendations/v1/papers/forpaper/ARXIV:2401.12345"
             ).mock(return_value=httpx.Response(500, json={"error": "boom"}))
@@ -1709,9 +1778,12 @@ class TestDailySummaryRelatedPapers:
                 new_callable=AsyncMock, return_value=self._window_items(),
             ),
             patch("messageinfra.scheduler.S2_POLITE_DELAY", 0),
-            respx.mock(assert_all_called=False),
+            respx.mock(assert_all_called=False) as rsps,
         ):
-            route = respx.route(host="api.semanticscholar.org")
+            rsps.post(MINIMAX_CHAT_URL).mock(
+                return_value=_chat_response(self._narrative_payload())
+            )
+            route = rsps.route(host="api.semanticscholar.org")
             digest = await scheduler._generate_daily_summary()
 
         assert digest is not None

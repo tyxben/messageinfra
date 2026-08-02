@@ -37,7 +37,7 @@ from .models import (
     ProcessResponse,
     ProcessStats,
 )
-from .pipeline import Pipeline, _fix_parse_error, run_with_provider_fallback
+from .pipeline import Pipeline, _fix_parse_error
 from .prefilter import prefilter_items
 from .profile import profile_to_prompt
 from .sources.registry import SourceRegistry, _safe_error
@@ -52,6 +52,21 @@ BEIJING_TIMEZONE = timezone(timedelta(hours=8), name="Asia/Shanghai")
 # Daily summary narrative: max window items sent to the LLM in one call.
 # Reasoning models spend most of their budget thinking, so keep this small.
 DAILY_SUMMARY_ITEM_LIMIT = 12
+
+# Providers usable for the narrative's direct single-shot calls
+# (OpenAI-compatible chat APIs).
+_PROVIDER_BASE_URLS = {
+    "minimax": "https://api.minimaxi.com/v1",
+    "deepseek": "https://api.deepseek.com/v1",
+    "openai": "https://api.openai.com/v1",
+}
+# Model used when the provider serves as a fallback (the primary provider's
+# model comes from config).
+_PROVIDER_DEFAULT_MODELS = {
+    "minimax": "MiniMax-M3",
+    "deepseek": "deepseek-v4-flash",
+    "openai": "gpt-4o-mini",
+}
 # Polite delay (seconds) before each Semantic Scholar recommendations call.
 S2_POLITE_DELAY = 1.0
 # Cap on async manual-fetch task records kept in memory; oldest finished
@@ -133,10 +148,6 @@ class Scheduler:
         self._pipeline = Pipeline(self._config, profile=profile)
         self._storage = Storage(self._storage_path)
         self._trend = TrendAnalyzer(self._storage, self._config)
-        # Tool-free runtime dedicated to the daily-summary narrative: the
-        # pipeline runtime carries ReAct tools, and multi-turn tool flow
-        # times out with reasoning models on large briefing prompts.
-        self._narrative_rt = None
 
         self._task: asyncio.Task[None] | None = None
         self._running = False
@@ -867,42 +878,64 @@ class Scheduler:
 
     _URGENCY_RANK = {"high": 0, "medium": 1, "low": 2}
 
-    @property
-    def _narrative_runtime(self):
-        """Tool-free arcana runtime for the daily-summary narrative.
+    async def _llm_json_call(
+        self, provider: str, system: str, user: str
+    ) -> BriefingOverview | None:
+        """Single-shot OpenAI-compatible chat call for the daily narrative.
 
-        Lazily built with the same providers/budget as the pipeline runtime
-        but WITHOUT the ReAct tool set — multi-turn tool use makes
-        single-shot summarization calls time out on reasoning models.
-        Tests may inject a mock by assigning ``scheduler._narrative_rt``.
+        Returns a validated BriefingOverview, or None when the provider is
+        not configured, the call fails, or the output is not salvageable.
         """
-        if self._narrative_rt is None:
-            import arcana
+        if provider == self._config.provider.name:
+            api_key = self._config.provider.api_key
+            model = self._config.provider.model or _PROVIDER_DEFAULT_MODELS.get(provider, "")
+        else:
+            api_key = self._config.extra_providers.get(provider, "")
+            model = _PROVIDER_DEFAULT_MODELS.get(provider, "")
+        base_url = _PROVIDER_BASE_URLS.get(provider)
+        if not api_key or not base_url or not model:
+            logger.warning("Narrative: provider '%s' not configured — skipped", provider)
+            return None
 
-            self._narrative_rt = arcana.Runtime(
-                providers=self._config.build_providers(),
-                budget=arcana.Budget(
-                    max_cost_usd=self._config.budget.max_cost_usd,
-                    max_tokens=self._config.budget.max_tokens,
-                ),
-                config=arcana.RuntimeConfig(
-                    default_provider=self._config.provider.name,
-                    default_model=self._config.provider.model or None,
-                ),
+        from openai import AsyncOpenAI
+
+        client = AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=150.0)
+        try:
+            resp = await client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                response_format={"type": "json_object"},
+                # Reasoning models burn tokens on thinking before answering.
+                max_tokens=8000,
             )
-        return self._narrative_rt
+            raw = resp.choices[0].message.content or ""
+        finally:
+            await client.close()
+
+        data = _fix_parse_error(raw, ValueError("narrative output was not valid JSON"))
+        if data is None:
+            return None
+        try:
+            return BriefingOverview.model_validate(data)
+        except Exception:
+            logger.warning("Narrative: provider '%s' JSON failed schema validation", provider)
+            return None
 
     async def _generate_narrative(
         self, items: list[dict[str, Any]]
     ) -> BriefingOverview | None:
         """Generate a fresh briefing narrative over the 24h window.
 
-        Uses a dedicated tool-free arcana runtime (:func:`_narrative_runtime`) and the personalizer system
-        prompt, but asks for a :class:`BriefingOverview` directly — per-item
-        personalization scores are not needed for the daily summary.  The
-        window is capped at :data:`DAILY_SUMMARY_ITEM_LIMIT` items (high
-        urgency first, then most recent).  Returns None when the LLM is
-        unavailable or fails so the caller can fall back.
+        Uses direct single-shot API calls (NOT arcana's ReAct runtime —
+        multi-turn tool flow times out with reasoning models on briefing
+        prompts), trying the primary provider first, then each registered
+        fallback provider.  The window is capped at
+        :data:`DAILY_SUMMARY_ITEM_LIMIT` items (high urgency first, then
+        most recent).  Returns None when every provider fails so the caller
+        can fall back to copying latest_briefing.
         """
         try:
             # Two-stage stable sort: most recent first, then urgency rank.
@@ -922,22 +955,28 @@ class Scheduler:
             if profile:
                 goal_parts.append(profile_to_prompt(profile) + "\n")
             goal_parts.append("## Items\n\n" + self._format_window_items(ranked))
-
-            result = await run_with_provider_fallback(
-                self._narrative_runtime,
-                "\n".join(goal_parts),
-                self._config.extra_providers,
-                ok=lambda r: r.success and r.parsed is not None,
-                system=PERSONALIZER_AGENT_PROMPT,
-                response_format=BriefingOverview,
-                on_parse_error=_fix_parse_error,
+            goal_parts.append(
+                "\nRespond with ONLY the JSON object matching the briefing schema."
             )
-            if not result.success or result.parsed is None:
-                logger.warning(
-                    "Daily summary narrative generation failed — falling back to latest_briefing"
-                )
-                return None
-            return result.parsed
+
+            providers = [self._config.provider.name] + [
+                n for n in self._config.extra_providers if n != self._config.provider.name
+            ]
+            for provider in providers:
+                try:
+                    narrative = await self._llm_json_call(
+                        provider, PERSONALIZER_AGENT_PROMPT, "\n".join(goal_parts)
+                    )
+                except Exception:
+                    logger.exception("Narrative call failed on provider '%s'", provider)
+                    continue
+                if narrative is not None:
+                    return narrative
+            logger.warning(
+                "Daily summary narrative generation failed on all providers "
+                "— falling back to latest_briefing"
+            )
+            return None
         except Exception:
             logger.exception(
                 "Daily summary narrative generation failed — falling back to latest_briefing"

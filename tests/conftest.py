@@ -89,6 +89,46 @@ from messageinfra.models import (  # noqa: E402
 # ---------------------------------------------------------------------------
 
 
+# Provider key env vars scrubbed in every test. Config.from_env() auto-loads
+# the repo-root .env (real keys) into os.environ — without this guard any
+# code path calling an LLM directly (e.g. the daily-summary narrative) would
+# make real paid API calls during tests.
+_PROVIDER_KEY_VARS = (
+    "MESSAGEINFRA_API_KEY",
+    "MESSAGEINFRA_PROVIDER_DEEPSEEK",
+    "MESSAGEINFRA_PROVIDER_OPENAI",
+    "MESSAGEINFRA_PROVIDER_ANTHROPIC",
+    "MESSAGEINFRA_PROVIDER_MINIMAX",
+    "DEEPSEEK_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "MINIMAX_API_KEY",
+)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_llm_calls(monkeypatch):
+    """Scrub provider keys and block repo .env loading so tests never call real LLM APIs."""
+    for var in _PROVIDER_KEY_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+    from pathlib import Path
+
+    from messageinfra import config as _config_mod
+
+    real_load = _config_mod._load_dotenv
+    repo_env = (Path(_config_mod.__file__).resolve().parents[2] / ".env").resolve()
+
+    def _guarded_load(path):
+        # Block only the auto-detected repo .env (real keys); explicit
+        # env_file= paths in config tests still load normally.
+        if Path(path).resolve() == repo_env:
+            return None
+        return real_load(path)
+
+    monkeypatch.setattr("messageinfra.config._load_dotenv", _guarded_load)
+
+
 def make_item(
     source: str = "test",
     content: str = "Test content for processing.",
