@@ -13,7 +13,7 @@ services:
       - .env
     environment:
       - MESSAGEINFRA_DB=/data/messageinfra.db
-      - MESSAGEINFRA_TOPICS=ai,tech,agent_safety,web3,world_model
+      - MESSAGEINFRA_TOPICS=ai,tech,agent_safety,web3,world_model,agent_identity
       - MESSAGEINFRA_INTERVAL_MINUTES=720
       - MESSAGEINFRA_DEEPSEEK_OFFPEAK_ONLY=${MESSAGEINFRA_DEEPSEEK_OFFPEAK_ONLY:-true}
       - MESSAGEINFRA_PROFILE=/app/profile.yaml

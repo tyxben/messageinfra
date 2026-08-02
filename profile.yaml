@@ -57,6 +57,13 @@ interests:
     time_decay: normal
     preferred_sources: [DeepMind Blog, Hugging Face Blog, arXiv]
     note: 世界模型 world model 视频生成 video generation sora genie v-jepa 空间智能 spatial intelligence 具身智能 embodied 视频预测 video prediction 神经模拟器 物理仿真 3d 场景生成
+  - topic: Agent 身份与治理 agent identity governance
+    weight: 0.9
+    preferred_types: [paper, blog, code, news]
+    depth: deep
+    time_decay: normal
+    preferred_sources: [arXiv, GitHub, Hacker News]
+    note: agent 身份认证 authentication 授权 authorization OAuth OIDC MCP auth A2A 委派 delegation 权限 scope 审计 audit 可验证凭证 verifiable credentials DID SPIFFE 工作负载身份 workload identity 策略 policy 零信任 zero trust 治理 governance 问责 accountability
   - topic: AI safety
     weight: 0.9
     preferred_types: [paper, blog]

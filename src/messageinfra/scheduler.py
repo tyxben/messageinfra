@@ -89,7 +89,7 @@ class Scheduler:
         profile=None,
     ) -> None:
         self._config = config or Config.from_env()
-        self._topics = topics or ["ai", "tech", "agent_safety", "china", "web3", "world_model"]
+        self._topics = topics or ["ai", "tech", "agent_safety", "china", "web3", "world_model", "agent_identity"]
         self._interval_minutes = interval_minutes
         self._storage_path = storage_path
 

@@ -131,7 +131,7 @@ docker compose up -d --build
 
 鉴权说明：默认 **鉴权关闭**（任何人可访问 API）。只有设置了 `MESSAGEINFRA_SERVER_KEY` 后才会开启 Bearer 校验。默认 `docker-compose` 只绑定 `127.0.0.1` 尚可，但**只要服务可能被 localhost 之外访问（改端口映射 / 加反代 / 暴露公网），就必须设置该 key**——否则 `/fetch`、`/archive`、`/profile`、`/feedback` 等写端点对任意可达者开放（启动时未设会打印告警）。
 
-可选主题（`MESSAGEINFRA_TOPICS` 可选值，由源注册表内置）：`ai`、`agent_safety`、`tech`、`finance`、`crypto`、`china`、`opensource`、`world`、`science`、`web3`、`world_model`。
+可选主题（`MESSAGEINFRA_TOPICS` 可选值，由源注册表内置）：`ai`、`agent_safety`、`tech`、`finance`、`crypto`、`china`、`opensource`、`world`、`science`、`web3`、`world_model`、`agent_identity`。
 
 DeepSeek 账户通知称峰谷定价“预计 7 月中旬开始”，尚未给出精确生效日；高峰期所有计费项为平时 2 倍，非高峰没有额外折扣。仓库先行启用保护，但不硬编码生效日期。策略只约束后台自动轮次：自动任务在固定北京时间半开区间 `[08:45, 12:05)` 和 `[13:45, 18:05)` 不会启动，并在状态接口 `/api/v1/scheduler` 中返回 `next_run_at` 与 `deferred_reason`。官方计价高峰本身按 `[09:00, 12:00)` 和 `[14:00, 18:00)` 判断。手动 `/fetch`、同步/异步 `/process`、CLI、MCP 和直接库调用仍会立即执行；仪表盘会在高峰手动抓取前确认，手动 fetch 的 HTTP/CLI/MCP 入口也会返回或显示计价警告。其他直接处理入口由调用方自行控制执行时段。
 

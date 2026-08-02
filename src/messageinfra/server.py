@@ -210,7 +210,7 @@ def get_scheduler() -> Scheduler:
     global _scheduler
     if _scheduler is None:
         cfg = Config.from_env()
-        topics = os.environ.get("MESSAGEINFRA_TOPICS", "ai,tech,agent_safety,china,web3,world_model").split(",")
+        topics = os.environ.get("MESSAGEINFRA_TOPICS", "ai,tech,agent_safety,china,web3,world_model,agent_identity").split(",")
         interval = int(os.environ.get("MESSAGEINFRA_INTERVAL_MINUTES", "720"))
         _scheduler = Scheduler(
             config=cfg,

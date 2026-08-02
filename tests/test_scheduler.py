@@ -903,7 +903,7 @@ class TestConstruction:
 
     def test_default_topics(self) -> None:
         scheduler = Scheduler()
-        assert scheduler._topics == ["ai", "tech", "agent_safety", "china", "web3", "world_model"]
+        assert scheduler._topics == ["ai", "tech", "agent_safety", "china", "web3", "world_model", "agent_identity"]
 
     def test_custom_topics(self) -> None:
         scheduler = Scheduler(topics=["finance", "crypto"])
@@ -1612,7 +1612,7 @@ class TestEmptyTopics:
         treated as falsy and replaced with defaults.  run_once() still works
         even if the registry returns no sources for those topics.
         """
-        default_topics = ["ai", "tech", "agent_safety", "china", "web3", "world_model"]
+        default_topics = ["ai", "tech", "agent_safety", "china", "web3", "world_model", "agent_identity"]
         scheduler = Scheduler(topics=[], storage_path=tmp_db_path)
         # Empty list is falsy — defaults kick in
         assert scheduler._topics == default_topics

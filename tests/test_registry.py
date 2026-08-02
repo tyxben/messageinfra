@@ -653,3 +653,40 @@ class TestWorldModelFeeds:
         assert any(n.startswith("arxiv:") for n in names)
         assert any(n.startswith("reddit:r/reinforcementlearning") for n in names)
         assert "github:topic:world-model" in names
+
+
+# ---------------------------------------------------------------------------
+# Agent identity & governance feeds
+# ---------------------------------------------------------------------------
+
+
+class TestAgentIdentityFeeds:
+    def test_agent_identity_topic_is_available(self):
+        reg = SourceRegistry()
+        assert "agent_identity" in CURATED_FEEDS
+        assert "agent_identity" in reg.topics
+        assert "agent_identity" in ALL_TOPICS
+
+    def test_agent_identity_feeds_build_into_rss_sources(self):
+        reg = SourceRegistry()
+        sources = reg.by_topics(["agent_identity"])
+        rss_sources = [s for s in sources if isinstance(s, RssSource)]
+        names = [s.name for s in rss_sources]
+        assert names == [f["name"] for f in CURATED_FEEDS["agent_identity"]]
+        assert "Auth0 Blog" in names
+        assert "OpenID Foundation" in names
+        assert "SPIFFE Blog" in names
+
+    def test_agent_identity_feed_urls_unique(self):
+        urls = [f["url"] for f in CURATED_FEEDS["agent_identity"]]
+        assert len(urls) == len(set(urls))
+
+    def test_agent_identity_native_sources(self):
+        reg = SourceRegistry()
+        sources = reg.by_topics(["agent_identity"])
+        names = [s.name for s in sources]
+        assert any(n.startswith("arxiv:") for n in names)
+        assert any(n.startswith("reddit:r/mcp") for n in names)
+        assert any(n.startswith("reddit:r/AI_Agents") for n in names)
+        assert "github:topic:verifiable-credentials" in names
+        assert "github:topic:agent2agent" in names

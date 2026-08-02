@@ -118,6 +118,23 @@ CURATED_FEEDS: dict[str, list[dict[str, str]]] = {
         {"url": "https://rsshub.app/arxiv/search_query=all:%22world%20model%22&sortBy=submittedDate&sortOrder=descending", "name": "arXiv World Model Papers"},
         {"url": "https://www.reddit.com/r/reinforcementlearning/.rss", "name": "r/reinforcementlearning"},
     ],
+    "agent_identity": [
+        # Agentic identity — vendors shipping agent authN/authZ (verified feeds)
+        {"url": "https://auth0.com/blog/rss.xml", "name": "Auth0 Blog"},
+        {"url": "https://devblogs.microsoft.com/identity/feed/", "name": "Microsoft Entra Identity"},
+        {"url": "https://developer.okta.com/feed.xml", "name": "Okta Developer"},
+        # Standards bodies (OAuth/OIDC for agents, A2A authorization)
+        {"url": "https://openid.net/feed/", "name": "OpenID Foundation"},
+        # Decentralized identity / verifiable credentials
+        {"url": "https://indicio.tech/feed/", "name": "Indicio"},
+        # Workload identity
+        {"url": "https://spiffe.io/blog/index.xml", "name": "SPIFFE Blog"},
+        # Identity security analysts / governance frameworks
+        {"url": "https://www.kuppingercole.com/rss", "name": "KuppingerCole"},
+        {"url": "https://cloudsecurityalliance.org/feed", "name": "Cloud Security Alliance"},
+        # Agent security practice (prompt injection, agent privilege abuse, MCP)
+        {"url": "https://embracethered.com/blog/index.xml", "name": "Embrace The Red"},
+    ],
 }
 
 # All available topic keys
@@ -193,6 +210,19 @@ NATIVE_SOURCES: dict[str, list[dict]] = {
         {"type": "github", "kwargs": {"query": "topic:world-model", "max_items": 10}},
         {"type": "serper", "kwargs": {"query": "world model Genie Sora V-JEPA 世界模型", "search_type": "news"}, "key": "serper"},
         {"type": "tavily", "kwargs": {"query": "world model video generation spatial intelligence"}, "key": "tavily"},
+    ],
+    "agent_identity": [
+        {"type": "arxiv", "kwargs": {"query": 'all:"agentic AI" AND (all:identity OR all:governance)', "max_items": 15}},
+        {"type": "arxiv", "kwargs": {"query": 'all:"AI agent" AND (all:authentication OR all:authorization OR all:delegation)', "max_items": 10}},
+        {"type": "semanticscholar", "kwargs": {"query": "agentic AI identity governance authentication delegation", "max_items": 10}},
+        {"type": "semanticscholar", "kwargs": {"query": "AI agent authorization OAuth MCP access control", "max_items": 10}},
+        {"type": "reddit", "kwargs": {"subreddit": "mcp", "sort": "hot", "max_items": 15}},
+        {"type": "reddit", "kwargs": {"subreddit": "AI_Agents", "sort": "hot", "max_items": 10}},
+        # agent identity tooling is largely open source — track new repos directly
+        {"type": "github", "kwargs": {"query": "topic:verifiable-credentials", "max_items": 10}},
+        {"type": "github", "kwargs": {"query": "topic:agent2agent", "max_items": 10}},
+        {"type": "serper", "kwargs": {"query": "agent identity authentication agentic AI governance OAuth MCP", "search_type": "news"}, "key": "serper"},
+        {"type": "tavily", "kwargs": {"query": "agentic AI identity governance delegation audit zero trust"}, "key": "tavily"},
     ],
 }
 
