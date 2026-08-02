@@ -12,6 +12,13 @@ from ..models import InfoItem
 from .base import BaseHTTPSource, SourceError
 from ._dateutil import parse_date
 
+# Some feeds sit behind Cloudflare-style bot protection that 403s httpx's
+# default User-Agent; presenting a browser UA keeps them reachable.
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+)
+
 
 class RssSource(BaseHTTPSource):
     """Fetch items from RSS/Atom feeds."""
@@ -23,7 +30,11 @@ class RssSource(BaseHTTPSource):
         max_items: int = 50,
         timeout: int = 15,
     ) -> None:
-        super().__init__(timeout=timeout, follow_redirects=True)
+        super().__init__(
+            timeout=timeout,
+            follow_redirects=True,
+            headers={"User-Agent": USER_AGENT},
+        )
         self.url = url
         self._name = source_name or f"rss:{url}"
         self.max_items = max_items
