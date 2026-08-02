@@ -246,3 +246,88 @@ class TestHackerNewsSource:
         assert src._client is not None
         await src.close()
         assert src._client is None
+
+
+# ---------------------------------------------------------------------------
+# Algolia keyword-search mode (query=...)
+# ---------------------------------------------------------------------------
+
+ALGOLIA_API = "https://hn.algolia.com/api/v1/search_by_date"
+
+SAMPLE_ALGOLIA_RESPONSE = {
+    "hits": [
+        {
+            "objectID": "3001",
+            "title": "Agent identity is the new IAM frontier",
+            "url": "https://example.com/agent-identity",
+            "story_text": None,
+            "points": 120,
+            "num_comments": 55,
+            "author": "dave",
+            "created_at_i": 1754000000,
+        },
+        {
+            "objectID": "3002",
+            "title": "Ask HN: How do you audit AI agent delegation?",
+            "url": None,
+            "story_text": "We are struggling with...",
+            "points": 45,
+            "num_comments": 30,
+            "author": "erin",
+            "created_at_i": 1754100000,
+        },
+    ]
+}
+
+
+class TestHackerNewsSearch:
+    def test_name_property_with_query(self):
+        src = HackerNewsSource(query="agent identity")
+        assert src.name == "hackernews:search:agent identity"
+
+    def test_name_property_without_query_unchanged(self):
+        src = HackerNewsSource(story_type="best")
+        assert src.name == "hackernews:best"
+
+    @respx.mock
+    async def test_search_fetch(self):
+        respx.get(ALGOLIA_API).mock(
+            return_value=httpx.Response(200, json=SAMPLE_ALGOLIA_RESPONSE)
+        )
+        src = HackerNewsSource(query="agent identity", max_items=10)
+        items = await src.fetch()
+        assert len(items) == 2
+        assert items[0].title == "Agent identity is the new IAM frontier"
+        assert items[0].source == "hackernews:search:agent identity"
+        assert items[0].metadata["score"] == 120
+        assert items[0].metadata["hn_id"] == "3001"
+        await src.close()
+
+    @respx.mock
+    async def test_search_self_post_uses_hn_url(self):
+        respx.get(ALGOLIA_API).mock(
+            return_value=httpx.Response(200, json=SAMPLE_ALGOLIA_RESPONSE)
+        )
+        src = HackerNewsSource(query="agent identity", max_items=10)
+        items = await src.fetch()
+        assert items[1].url == "https://news.ycombinator.com/item?id=3002"
+        assert "We are struggling with" in items[1].content
+        await src.close()
+
+    @respx.mock
+    async def test_search_error_raises_source_error(self):
+        respx.get(ALGOLIA_API).mock(return_value=httpx.Response(500))
+        src = HackerNewsSource(query="agent identity")
+        with pytest.raises(SourceError, match="Algolia"):
+            await src.fetch()
+        await src.close()
+
+    @respx.mock
+    async def test_search_empty_hits(self):
+        respx.get(ALGOLIA_API).mock(
+            return_value=httpx.Response(200, json={"hits": []})
+        )
+        src = HackerNewsSource(query="nonexistenttopic123")
+        items = await src.fetch()
+        assert items == []
+        await src.close()

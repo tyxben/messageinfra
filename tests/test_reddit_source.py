@@ -252,3 +252,85 @@ class TestRedditSource:
         assert src._client is not None
         await src.close()
         assert src._client is None
+
+
+# ---------------------------------------------------------------------------
+# .rss fallback when the JSON API is IP-blocked (403)
+# ---------------------------------------------------------------------------
+
+SAMPLE_REDDIT_RSS = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>r/programming</title>
+  <entry>
+    <title>Fallback post</title>
+    <link href="https://www.reddit.com/r/programming/comments/abc/fallback_post/"/>
+    <summary>&lt;p&gt;Some &lt;b&gt;HTML&lt;/b&gt; content&lt;/p&gt;</summary>
+    <author><name>user3</name></author>
+    <published>2026-08-01T10:00:00+00:00</published>
+    <updated>2026-08-01T10:00:00+00:00</updated>
+  </entry>
+  <entry>
+    <title>Second post</title>
+    <link href="https://www.reddit.com/r/programming/comments/def/second_post/"/>
+    <summary>&lt;p&gt;More content&lt;/p&gt;</summary>
+    <published>2026-08-01T09:00:00+00:00</published>
+    <updated>2026-08-01T09:00:00+00:00</updated>
+  </entry>
+</feed>
+"""
+
+
+class TestRedditRssFallback:
+    @respx.mock
+    async def test_403_falls_back_to_rss(self):
+        respx.get(f"{REDDIT_BASE}/r/programming/hot.json").mock(
+            return_value=httpx.Response(403, text="Blocked")
+        )
+        respx.get(f"{REDDIT_BASE}/r/programming/hot/.rss").mock(
+            return_value=httpx.Response(200, text=SAMPLE_REDDIT_RSS)
+        )
+        src = RedditSource(subreddit="programming", sort="hot")
+        items = await src.fetch()
+        assert len(items) == 2
+        assert items[0].title == "Fallback post"
+        assert "Some HTML content" in items[0].content
+        assert "<" not in items[0].content
+        assert items[0].metadata["via"] == "rss"
+        assert items[0].metadata["subreddit"] == "programming"
+        await src.close()
+
+    @respx.mock
+    async def test_non_403_error_does_not_fallback(self):
+        respx.get(f"{REDDIT_BASE}/r/programming/hot.json").mock(
+            return_value=httpx.Response(500, text="Server Error")
+        )
+        src = RedditSource(subreddit="programming", sort="hot")
+        with pytest.raises(SourceError, match="Reddit API failed"):
+            await src.fetch()
+        await src.close()
+
+    @respx.mock
+    async def test_rss_fallback_failure_raises(self):
+        respx.get(f"{REDDIT_BASE}/r/programming/hot.json").mock(
+            return_value=httpx.Response(403, text="Blocked")
+        )
+        respx.get(f"{REDDIT_BASE}/r/programming/hot/.rss").mock(
+            return_value=httpx.Response(403, text="Blocked")
+        )
+        src = RedditSource(subreddit="programming", sort="hot")
+        with pytest.raises(SourceError, match="Reddit RSS fallback failed"):
+            await src.fetch()
+        await src.close()
+
+    @respx.mock
+    async def test_fallback_preserves_source_name(self):
+        respx.get(f"{REDDIT_BASE}/r/mcp/hot.json").mock(
+            return_value=httpx.Response(403, text="Blocked")
+        )
+        respx.get(f"{REDDIT_BASE}/r/mcp/hot/.rss").mock(
+            return_value=httpx.Response(200, text=SAMPLE_REDDIT_RSS)
+        )
+        src = RedditSource(subreddit="mcp", sort="hot")
+        items = await src.fetch()
+        assert items[0].source == "reddit:r/mcp/hot"
+        await src.close()

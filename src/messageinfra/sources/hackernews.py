@@ -10,26 +10,78 @@ from ..models import InfoItem
 from .base import BaseHTTPSource, SourceError
 
 HN_API = "https://hacker-news.firebaseio.com/v0"
+HN_ALGOLIA = "https://hn.algolia.com/api/v1/search_by_date"
 
 
 class HackerNewsSource(BaseHTTPSource):
-    """Fetch stories from Hacker News API (free, no key)."""
+    """Fetch stories from Hacker News API (free, no key).
+
+    Two modes:
+    - story_type mode (default): top/new/best/ask/show stories.
+    - query mode (``query=...``): keyword search via the Algolia HN API,
+      newest first — useful for topic subscriptions.
+    """
 
     def __init__(
         self,
         story_type: str = "top",  # top, new, best, ask, show
         max_items: int = 30,
         timeout: int = 15,
+        query: str = "",
     ) -> None:
         super().__init__(timeout=timeout)
         self.story_type = story_type
         self.max_items = max_items
+        self.query = query
 
     @property
     def name(self) -> str:
+        if self.query:
+            return f"hackernews:search:{self.query}"
         return f"hackernews:{self.story_type}"
 
     async def fetch(self) -> list[InfoItem]:
+        if self.query:
+            return await self._fetch_search()
+        return await self._fetch_stories()
+
+    async def _fetch_search(self) -> list[InfoItem]:
+        """Keyword search via the Algolia HN API (free, no key)."""
+        try:
+            resp = await self._request_with_retry(
+                "GET",
+                HN_ALGOLIA,
+                params={"query": self.query, "tags": "story", "hitsPerPage": self.max_items},
+            )
+            hits = resp.json().get("hits", [])
+            items: list[InfoItem] = []
+            for hit in hits:
+                title = hit.get("title", "")
+                url = hit.get("url", "") or f"https://news.ycombinator.com/item?id={hit.get('objectID', '')}"
+                content = hit.get("story_text") or title
+                if hit.get("url"):
+                    content = f"{content}\n\nURL: {hit['url']}"
+                ts = hit.get("created_at_i", 0)
+                items.append(
+                    InfoItem(
+                        source=self.name,
+                        content=content,
+                        title=title,
+                        url=url,
+                        timestamp=datetime.fromtimestamp(ts, tz=timezone.utc) if ts else datetime.now(timezone.utc),
+                        metadata={
+                            "hn_id": hit.get("objectID"),
+                            "score": hit.get("points", 0),
+                            "comments": hit.get("num_comments", 0),
+                            "author": hit.get("author", ""),
+                        },
+                    )
+                )
+            return items
+        except httpx.HTTPError as e:
+            raise SourceError(f"Hacker News Algolia API failed: {e}") from e
+
+    async def _fetch_stories(self) -> list[InfoItem]:
         try:
             client = self._ensure_client()
 

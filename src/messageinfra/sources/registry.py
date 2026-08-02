@@ -134,6 +134,18 @@ CURATED_FEEDS: dict[str, list[dict[str, str]]] = {
         {"url": "https://cloudsecurityalliance.org/feed", "name": "Cloud Security Alliance"},
         # Agent security practice (prompt injection, agent privilege abuse, MCP)
         {"url": "https://embracethered.com/blog/index.xml", "name": "Embrace The Red"},
+        # Identity vendors / infra
+        {"url": "https://workos.com/blog/rss.xml", "name": "WorkOS Blog"},
+        {"url": "https://fusionauth.io/blog/feed.xml", "name": "FusionAuth Blog"},
+        {"url": "https://github.com/keycloak/keycloak/releases.atom", "name": "Keycloak Releases"},
+        # Identity/security media
+        {"url": "https://venturebeat.com/category/security/feed/", "name": "VentureBeat Security"},
+        {"url": "https://www.darkreading.com/rss.xml", "name": "Dark Reading"},
+        # Standards / government
+        {"url": "https://www.nist.gov/blogs/cybersecurity-insights/rss.xml", "name": "NIST Cybersecurity Insights"},
+        {"url": "https://www.cisa.gov/cybersecurity-advisories/all.xml", "name": "CISA Advisories"},
+        # AI governance
+        {"url": "https://importai.substack.com/feed", "name": "Import AI"},
     ],
 }
 
@@ -221,6 +233,9 @@ NATIVE_SOURCES: dict[str, list[dict]] = {
         # agent identity tooling is largely open source — track new repos directly
         {"type": "github", "kwargs": {"query": "topic:verifiable-credentials", "max_items": 10}},
         {"type": "github", "kwargs": {"query": "topic:agent2agent", "max_items": 10}},
+        # keyword subscriptions on HN (Algolia API — works where reddit JSON is IP-blocked)
+        {"type": "hackernews", "kwargs": {"query": "agent identity", "max_items": 10}},
+        {"type": "hackernews", "kwargs": {"query": "agentic AI governance", "max_items": 10}},
         {"type": "serper", "kwargs": {"query": "agent identity authentication agentic AI governance OAuth MCP", "search_type": "news"}, "key": "serper"},
         {"type": "tavily", "kwargs": {"query": "agentic AI identity governance delegation audit zero trust"}, "key": "tavily"},
     ],
@@ -265,6 +280,7 @@ class SourceRegistry:
         # Map type name to class
         builders = {
             "arxiv": ArxivSource,
+            "hackernews": HackerNewsSource,
             "lobsters": LobstersSource,
             "reddit": RedditSource,
             "devto": DevToSource,

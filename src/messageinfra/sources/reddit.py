@@ -2,18 +2,28 @@
 
 from __future__ import annotations
 
+import html as html_mod
+import re
 from datetime import datetime, timezone
 
+import feedparser
 import httpx
 
 from ..models import InfoItem
+from ._dateutil import parse_date
 from .base import BaseHTTPSource, SourceError
+from .rss import USER_AGENT as BROWSER_UA
 
 REDDIT_BASE = "https://www.reddit.com"
 
 
 class RedditSource(BaseHTTPSource):
-    """Fetch posts from a subreddit via Reddit's public JSON API."""
+    """Fetch posts from a subreddit via Reddit's public JSON API.
+
+    Reddit 403s the JSON API from datacenter IPs. On a 403 we fall back to
+    the public ``.rss`` endpoint with a browser User-Agent, which Reddit
+    still serves (with reduced metadata: no score/comment counts).
+    """
 
     def __init__(
         self,
@@ -37,6 +47,16 @@ class RedditSource(BaseHTTPSource):
         return f"reddit:r/{self.subreddit}/{self.sort}"
 
     async def fetch(self) -> list[InfoItem]:
+        try:
+            return await self._fetch_json()
+        except SourceError as e:
+            # JSON API is IP-blocked (403) from datacenters; the .rss
+            # endpoint with a browser UA still works as a degraded fallback.
+            if "403" not in str(e):
+                raise
+            return await self._fetch_rss()
+
+    async def _fetch_json(self) -> list[InfoItem]:
         try:
             client = self._ensure_client()
 
@@ -91,3 +111,35 @@ class RedditSource(BaseHTTPSource):
 
         except httpx.HTTPError as e:
             raise SourceError(f"Reddit API failed: {e}") from e
+
+    async def _fetch_rss(self) -> list[InfoItem]:
+        """Degraded fallback via the public .rss endpoint (browser UA)."""
+        client = self._ensure_client()
+        url = f"{REDDIT_BASE}/r/{self.subreddit}/{self.sort}/.rss?limit={self.max_items}"
+        try:
+            resp = await client.get(url, headers={"User-Agent": BROWSER_UA})
+            resp.raise_for_status()
+        except httpx.HTTPError as e:
+            raise SourceError(f"Reddit RSS fallback failed: {e}") from e
+
+        feed = feedparser.parse(resp.text)
+        items: list[InfoItem] = []
+        for entry in feed.entries[: self.max_items]:
+            content = entry.get("summary", "") or entry.get("description", "")
+            content = html_mod.unescape(re.sub(r"<[^>]+>", " ", content))
+            content = re.sub(r"\s+", " ", content).strip()
+            items.append(
+                InfoItem(
+                    source=self.name,
+                    content=content,
+                    title=entry.get("title", ""),
+                    url=entry.get("link", ""),
+                    timestamp=parse_date(None, "published", "updated", entry=entry),
+                    metadata={
+                        "subreddit": self.subreddit,
+                        "author": entry.get("author", ""),
+                        "via": "rss",
+                    },
+                )
+            )
+        return items

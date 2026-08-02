@@ -690,3 +690,4 @@ class TestAgentIdentityFeeds:
         assert any(n.startswith("reddit:r/AI_Agents") for n in names)
         assert "github:topic:verifiable-credentials" in names
         assert "github:topic:agent2agent" in names
+        assert "hackernews:search:agent identity" in names
