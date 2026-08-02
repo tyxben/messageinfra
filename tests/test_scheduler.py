@@ -1385,7 +1385,7 @@ class TestDailySummaryNarrative:
 
     def _make_scheduler_with_runtime(self, tmp_db_path: str, runtime) -> Scheduler:
         scheduler = Scheduler(storage_path=tmp_db_path)
-        scheduler._pipeline._runtime = runtime
+        scheduler._narrative_rt = runtime
         return scheduler
 
     def _window_items(self) -> list[dict]:
@@ -1613,7 +1613,7 @@ class TestDailySummaryRelatedPapers:
             )],
         )))
         scheduler = Scheduler(storage_path=tmp_db_path)
-        scheduler._pipeline._runtime = runtime
+        scheduler._narrative_rt = runtime
         return scheduler
 
     def _window_items(self) -> list[dict]:

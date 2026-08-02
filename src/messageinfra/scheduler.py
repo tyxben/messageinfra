@@ -50,7 +50,8 @@ PROCESS_REQUEST_ITEM_LIMIT = 200
 BEIJING_TIMEZONE = timezone(timedelta(hours=8), name="Asia/Shanghai")
 
 # Daily summary narrative: max window items sent to the LLM in one call.
-DAILY_SUMMARY_ITEM_LIMIT = 25
+# Reasoning models spend most of their budget thinking, so keep this small.
+DAILY_SUMMARY_ITEM_LIMIT = 12
 # Polite delay (seconds) before each Semantic Scholar recommendations call.
 S2_POLITE_DELAY = 1.0
 # Cap on async manual-fetch task records kept in memory; oldest finished
@@ -132,6 +133,10 @@ class Scheduler:
         self._pipeline = Pipeline(self._config, profile=profile)
         self._storage = Storage(self._storage_path)
         self._trend = TrendAnalyzer(self._storage, self._config)
+        # Tool-free runtime dedicated to the daily-summary narrative: the
+        # pipeline runtime carries ReAct tools, and multi-turn tool flow
+        # times out with reasoning models on large briefing prompts.
+        self._narrative_rt = None
 
         self._task: asyncio.Task[None] | None = None
         self._running = False
@@ -862,12 +867,37 @@ class Scheduler:
 
     _URGENCY_RANK = {"high": 0, "medium": 1, "low": 2}
 
+    @property
+    def _narrative_runtime(self):
+        """Tool-free arcana runtime for the daily-summary narrative.
+
+        Lazily built with the same providers/budget as the pipeline runtime
+        but WITHOUT the ReAct tool set — multi-turn tool use makes
+        single-shot summarization calls time out on reasoning models.
+        Tests may inject a mock by assigning ``scheduler._narrative_rt``.
+        """
+        if self._narrative_rt is None:
+            import arcana
+
+            self._narrative_rt = arcana.Runtime(
+                providers=self._config.build_providers(),
+                budget=arcana.Budget(
+                    max_cost_usd=self._config.budget.max_cost_usd,
+                    max_tokens=self._config.budget.max_tokens,
+                ),
+                config=arcana.RuntimeConfig(
+                    default_provider=self._config.provider.name,
+                    default_model=self._config.provider.model or None,
+                ),
+            )
+        return self._narrative_rt
+
     async def _generate_narrative(
         self, items: list[dict[str, Any]]
     ) -> BriefingOverview | None:
         """Generate a fresh briefing narrative over the 24h window.
 
-        Reuses the pipeline's arcana runtime and the personalizer system
+        Uses a dedicated tool-free arcana runtime (:func:`_narrative_runtime`) and the personalizer system
         prompt, but asks for a :class:`BriefingOverview` directly — per-item
         personalization scores are not needed for the daily summary.  The
         window is capped at :data:`DAILY_SUMMARY_ITEM_LIMIT` items (high
@@ -894,7 +924,7 @@ class Scheduler:
             goal_parts.append("## Items\n\n" + self._format_window_items(ranked))
 
             result = await run_with_provider_fallback(
-                self._pipeline.runtime,
+                self._narrative_runtime,
                 "\n".join(goal_parts),
                 self._config.extra_providers,
                 ok=lambda r: r.success and r.parsed is not None,
