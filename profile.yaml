@@ -43,6 +43,20 @@ interests:
     time_decay: fast
     preferred_sources: [Hacker News]
     note: 长期关注，非核心
+  - topic: Web3 公链 钱包 区块链
+    weight: 0.7
+    preferred_types: [news, blog, paper, code]
+    depth: balanced
+    time_decay: normal
+    preferred_sources: [Ethereum Blog, SlowMist, Decrypt, Bitcoin Optech, Trail of Bits]
+    note: 以太坊 ethereum solana bitcoin 智能合约 solidity 漏洞 被盗 defi nft layer2 rollup evm 稳定币 钱包安全 账户抽象 开源项目
+  - topic: 世界模型 world model
+    weight: 0.85
+    preferred_types: [paper, news, blog, code]
+    depth: deep
+    time_decay: normal
+    preferred_sources: [DeepMind Blog, Hugging Face Blog, arXiv]
+    note: 世界模型 world model 视频生成 video generation sora genie v-jepa 空间智能 spatial intelligence 具身智能 embodied 视频预测 video prediction 神经模拟器 物理仿真 3d 场景生成
   - topic: AI safety
     weight: 0.9
     preferred_types: [paper, blog]

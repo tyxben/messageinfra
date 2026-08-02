@@ -27,6 +27,7 @@ from .models import FeedbackRequest, ProcessRequest, ProcessResponse, TrendRepor
 from .pipeline import AsyncTaskManager, Pipeline
 from .storage import Storage
 from .trend import TrendAnalyzer
+from .web3 import build_web3_overview
 
 logger = logging.getLogger(__name__)
 
@@ -209,7 +210,7 @@ def get_scheduler() -> Scheduler:
     global _scheduler
     if _scheduler is None:
         cfg = Config.from_env()
-        topics = os.environ.get("MESSAGEINFRA_TOPICS", "ai,tech,agent_safety").split(",")
+        topics = os.environ.get("MESSAGEINFRA_TOPICS", "ai,tech,agent_safety,china,web3,world_model").split(",")
         interval = int(os.environ.get("MESSAGEINFRA_INTERVAL_MINUTES", "720"))
         _scheduler = Scheduler(
             config=cfg,
@@ -235,6 +236,15 @@ async def dashboard():
     html_path = _STATIC_DIR / "index.html"
     if not html_path.exists():
         raise HTTPException(status_code=404, detail="Dashboard not found")
+    return FileResponse(html_path, media_type="text/html")
+
+
+@app.get("/web3")
+async def web3_page():
+    """Serve the Web3 learning page HTML."""
+    html_path = _STATIC_DIR / "web3.html"
+    if not html_path.exists():
+        raise HTTPException(status_code=404, detail="Web3 page not found")
     return FileResponse(html_path, media_type="text/html")
 
 
@@ -322,12 +332,40 @@ async def health() -> dict:
 async def scheduler_status() -> dict:
     """Get scheduler status."""
     scheduler = get_scheduler()
+    now = datetime.now(timezone.utc)
+    peak_pricing_active = (
+        scheduler.deepseek_may_be_used
+        and scheduler.is_deepseek_peak_pricing(now)
+    )
+    protected_window_active = (
+        scheduler.deepseek_offpeak_policy_enabled
+        and scheduler.next_automatic_run_allowed_at(now) > now
+    )
     return {
         "is_running": scheduler.is_running,
+        "in_progress": scheduler.in_progress,
+        "stage": scheduler.current_stage,
         "run_count": scheduler.run_count,
         "last_run_at": scheduler.last_run_at.isoformat() if scheduler.last_run_at else None,
+        "next_run_at": scheduler.next_run_at.isoformat() if scheduler.next_run_at else None,
+        "deferred_until": (
+            scheduler.deferred_until.isoformat() if scheduler.deferred_until else None
+        ),
+        "deferred_reason": scheduler.deferred_reason,
         "topics": scheduler._topics,
         "interval_minutes": scheduler._interval_minutes,
+        "deepseek_offpeak_only": scheduler._config.deepseek_offpeak_only,
+        "deepseek_offpeak_policy_active": scheduler.deepseek_offpeak_policy_enabled,
+        "deepseek_may_be_used": scheduler.deepseek_may_be_used,
+        "deepseek_peak_pricing_active": peak_pricing_active,
+        "deepseek_protected_window_active": protected_window_active,
+        "pricing_timezone": "Asia/Shanghai",
+        "peak_windows": scheduler._config.deepseek_peak_windows,
+        "peak_guard_minutes": scheduler._config.deepseek_peak_guard_minutes,
+        "peak_resume_buffer_minutes": (
+            scheduler._config.deepseek_peak_resume_buffer_minutes
+        ),
+        "manual_runs_bypass_peak_policy": True,
     }
 
 
@@ -443,6 +481,92 @@ async def get_briefing() -> dict:
         return {"available": False, "message": "简报数据异常"}
 
 
+@app.get("/api/v1/web3", dependencies=[Depends(_check_auth)])
+async def get_web3_overview(
+    hours: int = Query(168, ge=1, le=8760),
+    limit: int = Query(500, ge=1, le=1000),
+) -> dict:
+    """Web3 learning overview: items grouped by category.
+
+    Categories: ``vuln`` (安全漏洞), ``chain`` (公链), ``wallet`` (钱包),
+    ``tech`` (新技术与学习).  Chain/wallet items carry ``detail: true`` —
+    the web3 page renders those with prominent source and full summary.
+    """
+    storage = get_storage()
+    recent = await storage.items_in_window(hours, limit=limit)
+    overview = build_web3_overview(recent)
+    return {"hours": hours, **overview}
+
+
+WEB3_SUMMARY_TIMEOUT_SECONDS = 120
+
+
+@app.get("/api/v1/web3/summary", dependencies=[Depends(_check_auth)])
+async def get_web3_summary(
+    request: Request,
+    hours: int = Query(168, ge=1, le=8760),
+    fresh: bool = Query(default=False),
+) -> dict:
+    """LLM-generated summary of recent web3 items (cached, ``fresh=true`` to regenerate)."""
+    import asyncio
+    import json
+
+    client_ip = request.client.host if request.client else "unknown"
+    if not _rate_limiter.check(client_ip):
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+
+    storage = get_storage()
+    cache_key = "web3_summary"
+    if not fresh:
+        cached_raw = await storage.memory_get(cache_key)
+        if cached_raw:
+            try:
+                cached = json.loads(cached_raw)
+                cached["cached"] = True
+                return cached
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+    recent = await storage.items_in_window(hours, limit=500)
+    overview = build_web3_overview(recent)
+    if overview["total"] == 0:
+        return {
+            "available": False,
+            "message": "时间窗内暂无 web3 条目，等调度器抓取后再生成",
+            "cached": False,
+        }
+
+    pipeline = get_pipeline()
+    try:
+        summary = await asyncio.wait_for(
+            pipeline.web3_summarize(overview["categories"]),
+            timeout=WEB3_SUMMARY_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError as e:
+        raise HTTPException(status_code=504, detail="Web3 summary timed out") from e
+    except Exception as e:
+        logger.exception("Web3 summary failed")
+        raise HTTPException(status_code=502, detail="Web3 summary failed") from e
+
+    payload = {
+        "available": True,
+        "summary": summary,
+        "hours": hours,
+        "items_total": overview["total"],
+        "counts": overview["counts"],
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "cached": False,
+    }
+    try:
+        await storage.memory_set(cache_key, json.dumps(
+            {k: v for k, v in payload.items() if k != "cached"},
+            ensure_ascii=False,
+        ))
+    except Exception:
+        logger.warning("Failed to cache web3 summary")
+    return payload
+
+
 @app.get("/api/v1/sources", dependencies=[Depends(_check_auth)])
 async def get_sources() -> dict:
     """Get the latest per-source health metadata from the scheduler.
@@ -504,6 +628,151 @@ async def search_items(
     return {"query": q, "total": len(items), "items": items}
 
 
+@app.get("/api/v1/item/{item_id}", dependencies=[Depends(_check_auth)])
+async def get_item(item_id: str) -> dict:
+    """Get the full detail record for a single stored item.
+
+    Powers the dashboard detail modal.  Returns 404 if the item does not
+    exist.  Field names are snake_case and stable; only keys backed by real
+    data are populated (the schema persists a flat projection of the
+    processed item, so rich nested fields like entities/intent are included
+    only when present in the stored payload).
+    """
+    storage = get_storage()
+    record = await storage.get_item(item_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Item not found")
+
+    original = record.get("original") or {}
+
+    # Prefer a long/full summary when one was persisted in the original
+    # payload; otherwise fall back to the short summary column.
+    summary = (
+        original.get("summary_long")
+        or original.get("summary")
+        or record.get("summary_short")
+        or ""
+    )
+
+    detail: dict = {
+        "id": record.get("id"),
+        "title": record.get("title") or original.get("title") or "",
+        "url": record.get("url") or original.get("url") or "",
+        "source": record.get("source"),
+        "processed_at": record.get("processed_at"),
+        "urgency": record.get("urgency"),
+        "topics": record.get("topics", []),
+        "summary": summary,
+        "filter_score": record.get("filter_score"),
+        "credibility_score": record.get("credibility_score"),
+        "info_type": record.get("info_type"),
+        "sentiment": record.get("sentiment"),
+        "priority": record.get("priority"),
+        "action": record.get("action"),
+        "opinion": record.get("opinion"),
+        "connection": record.get("connection"),
+        "cluster_id": record.get("cluster_id"),
+        "relevance_score": record.get("relevance_score"),
+    }
+
+    # Optional richer fields — only surfaced when present in the stored payload.
+    entities = original.get("entities")
+    if isinstance(entities, list):
+        detail["entities"] = entities
+    intent = original.get("intent")
+    if intent:
+        detail["intent"] = intent
+    reason = original.get("reason") or original.get("recommendation")
+    if reason:
+        detail["reason"] = reason
+
+    # Cluster siblings (cheap single query). Exclude the item itself.
+    cluster_id = record.get("cluster_id")
+    if cluster_id:
+        try:
+            siblings = await storage.find_by_cluster(cluster_id)
+            related = [s for s in siblings if s.get("id") != record.get("id")]
+            if related:
+                detail["related"] = related
+        except Exception:
+            logger.warning("Failed to load cluster siblings for %s", item_id)
+
+    return detail
+
+
+DEEP_ANALYSIS_TIMEOUT_SECONDS = 120
+
+
+@app.post("/api/v1/item/{item_id}/analyze", dependencies=[Depends(_check_auth)])
+async def deep_analyze_item(
+    item_id: str,
+    request: Request,
+    fresh: bool = Query(default=False),
+) -> dict:
+    """Generate (or return cached) in-depth LLM analysis for a single item.
+
+    One LLM call per item; the result is cached under
+    ``deep_analysis:{item_id}`` so repeat views are free.  ``fresh=true``
+    forces regeneration.
+    """
+    import asyncio
+    import json
+
+    client_ip = request.client.host if request.client else "unknown"
+    if not _rate_limiter.check(client_ip):
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+
+    storage = get_storage()
+    record = await storage.get_item(item_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Item not found")
+
+    cache_key = f"deep_analysis:{item_id}"
+    if not fresh:
+        cached_raw = await storage.memory_get(cache_key)
+        if cached_raw:
+            try:
+                cached = json.loads(cached_raw)
+                cached["cached"] = True
+                return cached
+            except (json.JSONDecodeError, TypeError):
+                pass  # Corrupt cache — regenerate
+
+    original = record.get("original") or {}
+    pipeline = get_pipeline()
+    try:
+        analysis = await asyncio.wait_for(
+            pipeline.deep_analyze(
+                title=record.get("title") or original.get("title") or "",
+                source=record.get("source") or "",
+                url=record.get("url") or original.get("url") or "",
+                content=original.get("content") or "",
+                topics=record.get("topics") or [],
+            ),
+            timeout=DEEP_ANALYSIS_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError as e:
+        raise HTTPException(status_code=504, detail="Deep analysis timed out") from e
+    except Exception as e:
+        logger.exception("Deep analysis failed for %s", item_id)
+        raise HTTPException(status_code=502, detail="Deep analysis failed") from e
+
+    payload = {
+        "item_id": item_id,
+        "analysis": analysis,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "cached": False,
+    }
+    try:
+        await storage.memory_set(cache_key, json.dumps(
+            {k: v for k, v in payload.items() if k != "cached"},
+            ensure_ascii=False,
+        ))
+    except Exception:
+        logger.warning("Failed to cache deep analysis for %s", item_id)
+    return payload
+
+
 @app.post("/api/v1/feedback", dependencies=[Depends(_check_auth)])
 async def submit_feedback(body: FeedbackRequest) -> dict:
     """Record user feedback (useful / not useful) on a stored item.
@@ -532,16 +801,75 @@ async def trigger_fetch(request: Request) -> dict:
     if not scheduler.is_running:
         raise HTTPException(status_code=503, detail="Scheduler is not running")
     try:
+        now = datetime.now(timezone.utc)
+        manual_pricing_warning = None
+        if scheduler.deepseek_may_be_used:
+            if scheduler.is_deepseek_peak_pricing(now):
+                manual_pricing_warning = "manual_run_during_deepseek_peak_pricing"
+            elif (
+                scheduler.deepseek_offpeak_policy_enabled
+                and scheduler.next_automatic_run_allowed_at(now) > now
+            ):
+                manual_pricing_warning = (
+                    "manual_run_may_cross_into_deepseek_peak_pricing"
+                )
         response = await scheduler.run_once()
         return {
             "status": "completed",
             "total": response.stats.total,
             "filtered_in": response.stats.filtered_in,
             "processing_time_ms": response.stats.processing_time_ms,
+            "pricing_warning": manual_pricing_warning,
         }
     except Exception as e:
         logger.exception("Manual fetch failed")
         raise HTTPException(status_code=500, detail="Fetch failed") from e
+
+
+@app.post("/api/v1/fetch/async", dependencies=[Depends(_check_auth)])
+async def trigger_fetch_async(request: Request) -> dict:
+    """Submit a manual fetch + process cycle in the background.
+
+    Returns immediately with a ``task_id``; poll
+    ``GET /api/v1/fetch/status/{task_id}`` for progress.  Returns 409 when a
+    cycle is already in progress.
+    """
+    client_ip = request.client.host if request.client else "unknown"
+    if not _rate_limiter.check(client_ip):
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+    scheduler = get_scheduler()
+    if not scheduler.is_running:
+        raise HTTPException(status_code=503, detail="Scheduler is not running")
+
+    now = datetime.now(timezone.utc)
+    manual_pricing_warning = None
+    if scheduler.deepseek_may_be_used:
+        if scheduler.is_deepseek_peak_pricing(now):
+            manual_pricing_warning = "manual_run_during_deepseek_peak_pricing"
+        elif (
+            scheduler.deepseek_offpeak_policy_enabled
+            and scheduler.next_automatic_run_allowed_at(now) > now
+        ):
+            manual_pricing_warning = "manual_run_may_cross_into_deepseek_peak_pricing"
+
+    task_id = scheduler.trigger_manual()
+    if task_id is None:
+        raise HTTPException(status_code=409, detail="A fetch cycle is already in progress")
+    return {
+        "task_id": task_id,
+        "status": "running",
+        "pricing_warning": manual_pricing_warning,
+    }
+
+
+@app.get("/api/v1/fetch/status/{task_id}", dependencies=[Depends(_check_auth)])
+async def fetch_task_status(task_id: str) -> dict:
+    """Poll the status of an async manual fetch task."""
+    scheduler = get_scheduler()
+    record = scheduler.manual_task_status(task_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Unknown task_id")
+    return record
 
 
 @app.get("/api/v1/archives", dependencies=[Depends(_check_auth)])

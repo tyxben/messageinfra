@@ -144,6 +144,37 @@ class TestByTopics:
 
 
 # ---------------------------------------------------------------------------
+# Domestic (China) feeds
+# ---------------------------------------------------------------------------
+
+
+class TestChinaFeeds:
+    def test_china_group_exists_and_is_available(self):
+        reg = SourceRegistry()
+        assert "china" in CURATED_FEEDS
+        assert "china" in reg.topics
+        assert "china" in ALL_TOPICS
+
+    def test_china_includes_cn_ai_media_feeds(self):
+        """The new Chinese AI-media subgroup is registered under china."""
+        names = [feed["name"] for feed in CURATED_FEEDS["china"]]
+        assert "机器之心" in names
+        assert any(n.startswith("量子位") for n in names)
+        # The classic china flashes are still present alongside the AI media.
+        assert any("36氪" in n for n in names)
+
+    def test_china_feeds_build_into_rss_sources(self):
+        reg = SourceRegistry()
+        sources = reg.by_topics(["china"])
+        rss_urls = {s.url for s in sources if isinstance(s, RssSource)}
+        assert "https://www.jiqizhixin.com/rss" in rss_urls
+        assert "https://rsshub.app/qbitai/category/资讯" in rss_urls
+        # Every curated china feed is represented.
+        for feed in CURATED_FEEDS["china"]:
+            assert feed["url"] in rss_urls
+
+
+# ---------------------------------------------------------------------------
 # SourceRegistry.all_sources
 # ---------------------------------------------------------------------------
 
@@ -553,3 +584,72 @@ class TestFetchConcurrentBackCompat:
 
         assert len(result) == 1
         assert result[0].content == "g"
+
+
+# ---------------------------------------------------------------------------
+# Web3 feeds
+# ---------------------------------------------------------------------------
+
+
+class TestWeb3Feeds:
+    def test_web3_topic_is_available(self):
+        reg = SourceRegistry()
+        assert "web3" in CURATED_FEEDS
+        assert "web3" in reg.topics
+        assert "web3" in ALL_TOPICS
+
+    def test_web3_feeds_build_into_rss_sources(self):
+        reg = SourceRegistry()
+        sources = reg.by_topics(["web3"])
+        rss_sources = [s for s in sources if isinstance(s, RssSource)]
+        names = [s.name for s in rss_sources]
+        assert names == [f["name"] for f in CURATED_FEEDS["web3"]]
+        assert "Ethereum Blog" in names
+        assert "SlowMist" in names
+        assert "Bitcoin Optech" in names
+
+    def test_web3_feed_urls_unique(self):
+        urls = [f["url"] for f in CURATED_FEEDS["web3"]]
+        assert len(urls) == len(set(urls))
+
+    def test_web3_native_sources(self):
+        reg = SourceRegistry()
+        sources = reg.by_topics(["web3"])
+        names = [s.name for s in sources]
+        assert any(n.startswith("reddit:r/ethereum") for n in names)
+        assert any(n.startswith("reddit:r/ethdev") for n in names)
+        assert "github:topic:web3" in names
+
+
+# ---------------------------------------------------------------------------
+# World model feeds
+# ---------------------------------------------------------------------------
+
+
+class TestWorldModelFeeds:
+    def test_world_model_topic_is_available(self):
+        reg = SourceRegistry()
+        assert "world_model" in CURATED_FEEDS
+        assert "world_model" in reg.topics
+        assert "world_model" in ALL_TOPICS
+
+    def test_world_model_feeds_build_into_rss_sources(self):
+        reg = SourceRegistry()
+        sources = reg.by_topics(["world_model"])
+        rss_sources = [s for s in sources if isinstance(s, RssSource)]
+        names = [s.name for s in rss_sources]
+        assert names == [f["name"] for f in CURATED_FEEDS["world_model"]]
+        assert "DeepMind Blog" in names
+        assert "arXiv World Model Papers" in names
+
+    def test_world_model_feed_urls_unique(self):
+        urls = [f["url"] for f in CURATED_FEEDS["world_model"]]
+        assert len(urls) == len(set(urls))
+
+    def test_world_model_native_sources(self):
+        reg = SourceRegistry()
+        sources = reg.by_topics(["world_model"])
+        names = [s.name for s in sources]
+        assert any(n.startswith("arxiv:") for n in names)
+        assert any(n.startswith("reddit:r/reinforcementlearning") for n in names)
+        assert "github:topic:world-model" in names

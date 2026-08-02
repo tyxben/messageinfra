@@ -303,6 +303,10 @@ class TestConfig:
         assert cfg.filter_threshold == 0.3
         assert cfg.max_batch_size == 50
         assert cfg.timeout_seconds == 30
+        assert cfg.deepseek_offpeak_only is False
+        assert cfg.deepseek_peak_windows == "09:00-12:00,14:00-18:00"
+        assert cfg.deepseek_peak_guard_minutes == 15
+        assert cfg.deepseek_peak_resume_buffer_minutes == 5
 
     def test_provider_config_defaults(self):
         pc = ProviderConfig()
@@ -325,17 +329,20 @@ class TestConfig:
             cfg = Config.from_env(env_file="/nonexistent/.env")
             assert cfg.provider.name == "deepseek"
             assert cfg.provider.api_key == ""
+            assert cfg.provider.model == "deepseek-v4-flash"
 
     def test_from_env_with_vars(self):
         env = {
             "MESSAGEINFRA_API_KEY": "sk-test",
             "MESSAGEINFRA_PROVIDER": "openai",
+            "MESSAGEINFRA_MODEL": "gpt-test",
             "MESSAGEINFRA_DB": "/tmp/test.db",
         }
         with patch.dict(os.environ, env, clear=True):
             cfg = Config.from_env(env_file="/nonexistent/.env")
             assert cfg.provider.name == "openai"
             assert cfg.provider.api_key == "sk-test"
+            assert cfg.provider.model == "gpt-test"
             assert cfg.storage.db_path == "/tmp/test.db"
 
     def test_from_env_extra_providers(self):
@@ -352,6 +359,101 @@ class TestConfig:
         with patch.dict(os.environ, {}, clear=True):
             cfg = Config.from_env(env_file="/nonexistent/.env", max_batch_size=10)
             assert cfg.max_batch_size == 10
+
+    def test_from_env_archive_settings(self):
+        env = {
+            "MESSAGEINFRA_ARCHIVE_RETENTION_DAYS": "7",
+            "MESSAGEINFRA_ARCHIVE_DIR": "/data/archives",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            cfg = Config.from_env(env_file="/nonexistent/.env")
+            assert cfg.archive_retention_days == 7
+            assert cfg.archive_dir == "/data/archives"
+
+    def test_from_env_archive_defaults(self):
+        with patch.dict(os.environ, {}, clear=True):
+            cfg = Config.from_env(env_file="/nonexistent/.env")
+            assert cfg.archive_retention_days == 30
+            assert cfg.archive_dir == "archives"
+
+    def test_from_env_archive_explicit_override_wins(self):
+        env = {"MESSAGEINFRA_ARCHIVE_RETENTION_DAYS": "7"}
+        with patch.dict(os.environ, env, clear=True):
+            cfg = Config.from_env(env_file="/nonexistent/.env", archive_retention_days=14)
+            assert cfg.archive_retention_days == 14
+
+    @pytest.mark.parametrize("value", ["1", "true", "yes", "on"])
+    def test_from_env_enables_deepseek_offpeak_policy(self, value):
+        with patch.dict(
+            os.environ,
+            {"MESSAGEINFRA_DEEPSEEK_OFFPEAK_ONLY": value},
+            clear=True,
+        ):
+            cfg = Config.from_env(env_file="/nonexistent/.env")
+        assert cfg.deepseek_offpeak_only is True
+
+    @pytest.mark.parametrize("value", ["0", "false", "no", "off"])
+    def test_from_env_disables_deepseek_offpeak_policy(self, value):
+        with patch.dict(
+            os.environ,
+            {"MESSAGEINFRA_DEEPSEEK_OFFPEAK_ONLY": value},
+            clear=True,
+        ):
+            cfg = Config.from_env(env_file="/nonexistent/.env")
+        assert cfg.deepseek_offpeak_only is False
+
+    def test_from_env_rejects_invalid_deepseek_offpeak_policy(self):
+        with patch.dict(
+            os.environ,
+            {"MESSAGEINFRA_DEEPSEEK_OFFPEAK_ONLY": "sometimes"},
+            clear=True,
+        ):
+            with pytest.raises(ValueError, match="must be a boolean"):
+                Config.from_env(env_file="/nonexistent/.env")
+
+    def test_from_env_reads_deepseek_peak_settings(self):
+        env = {
+            "MESSAGEINFRA_DEEPSEEK_PEAK_WINDOWS": "10:00-11:00",
+            "MESSAGEINFRA_DEEPSEEK_PEAK_GUARD_MINUTES": "20",
+            "MESSAGEINFRA_DEEPSEEK_PEAK_RESUME_BUFFER_MINUTES": "7",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            cfg = Config.from_env(env_file="/nonexistent/.env")
+        assert cfg.deepseek_peak_windows == "10:00-11:00"
+        assert cfg.deepseek_peak_guard_minutes == 20
+        assert cfg.deepseek_peak_resume_buffer_minutes == 7
+
+    def test_from_env_uses_only_matching_provider_key(self):
+        env = {
+            "MESSAGEINFRA_PROVIDER": "openai",
+            "DEEPSEEK_API_KEY": "wrong-provider-key",
+            "OPENAI_API_KEY": "openai-key",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            cfg = Config.from_env(env_file="/nonexistent/.env")
+        assert cfg.provider.api_key == "openai-key"
+        assert cfg.provider.model == ""
+
+    def test_from_env_does_not_misassign_another_provider_key(self):
+        env = {
+            "MESSAGEINFRA_PROVIDER": "openai",
+            "DEEPSEEK_API_KEY": "deepseek-only",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            cfg = Config.from_env(env_file="/nonexistent/.env")
+        assert cfg.provider.api_key == ""
+
+    def test_explicit_deepseek_policy_override_wins_over_env(self):
+        with patch.dict(
+            os.environ,
+            {"MESSAGEINFRA_DEEPSEEK_OFFPEAK_ONLY": "true"},
+            clear=True,
+        ):
+            cfg = Config.from_env(
+                env_file="/nonexistent/.env",
+                deepseek_offpeak_only=False,
+            )
+        assert cfg.deepseek_offpeak_only is False
 
     def test_from_env_strips_unquoted_inline_comments(self, tmp_path):
         env_file = tmp_path / ".env"
@@ -476,6 +578,55 @@ class TestPartialAgentOutput:
 
         assert resp.results[0].filter_result.score == 0.3
         assert resp.results[0].filter_result.passed is True
+
+
+class TestTopicInsightRelated:
+    """topic_insights carry clickable source-message links (related)."""
+
+    def test_topic_insight_related_defaults_empty(self):
+        from messageinfra.models import TopicInsight
+
+        ti = TopicInsight(topic="ai", summary="s")
+        assert ti.related == []
+
+    def test_topic_insight_round_trips_related_urls(self):
+        from messageinfra.models import (
+            BriefingOverview,
+            RelatedItem,
+            TopicInsight,
+        )
+
+        ti = TopicInsight(
+            topic="agent safety",
+            summary="s",
+            related=[
+                RelatedItem(
+                    title="A new eval suite",
+                    url="https://example.com/a",
+                    source="arxiv",
+                )
+            ],
+        )
+        briefing = BriefingOverview(topic_insights=[ti])
+
+        # Survives JSON serialization (the form the API/dashboard consume).
+        dumped = briefing.model_dump()
+        rel = dumped["topic_insights"][0]["related"]
+        assert rel == [
+            {"title": "A new eval suite", "url": "https://example.com/a", "source": "arxiv"}
+        ]
+
+        # And round-trips back into the typed model.
+        rebuilt = BriefingOverview.model_validate(dumped)
+        assert rebuilt.topic_insights[0].related[0].url == "https://example.com/a"
+
+    def test_legacy_briefing_without_related_still_loads(self):
+        """Older cached briefings have no `related` key -- must not break."""
+        from messageinfra.models import BriefingOverview
+
+        legacy = {"topic_insights": [{"topic": "ai", "summary": "s"}]}
+        b = BriefingOverview.model_validate(legacy)
+        assert b.topic_insights[0].related == []
 
 
 # ---------------------------------------------------------------------------

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from messageinfra.config import Config, ProviderConfig
 from messageinfra.models import (
     Analysis,
     Classification,
@@ -25,6 +26,18 @@ from messageinfra.storage import Storage
 from messageinfra.trend import TrendAnalyzer, _compute_direction
 
 from .conftest import FakeRunResult, make_item
+
+
+def test_runtime_uses_configured_default_provider(tmp_db_path: str) -> None:
+    cfg = Config(provider=ProviderConfig(name="anthropic", model="claude-test"))
+    analyzer = TrendAnalyzer(Storage(tmp_db_path), cfg)
+
+    with patch("messageinfra.trend.arcana.Runtime") as runtime_ctor:
+        assert analyzer.runtime is runtime_ctor.return_value
+
+    runtime_config = runtime_ctor.call_args.kwargs["config"]
+    assert runtime_config.default_provider == "anthropic"
+    assert runtime_config.default_model == "claude-test"
 
 
 # ---------------------------------------------------------------------------

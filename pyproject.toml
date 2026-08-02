@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Information filtering, analysis, and integration agent service"
 requires-python = ">=3.11"
 dependencies = [
-    "arcana-agent>=0.2.0",
+    "arcana-agent>=1.0.0",
     "pydantic>=2.0",
     "feedparser>=6.0",
     "httpx>=0.25",

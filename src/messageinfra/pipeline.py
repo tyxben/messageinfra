@@ -28,10 +28,12 @@ import arcana
 from .agents import (
     CLASSIFIER_AGENT_PROMPT,
     CREDIBILITY_AGENT_PROMPT,
+    DEEP_ANALYSIS_PROMPT,
     FILTER_AGENT_PROMPT,
     INTEGRATOR_AGENT_PROMPT,
     PERSONALIZER_AGENT_PROMPT,
     SUMMARIZER_AGENT_PROMPT,
+    WEB3_SUMMARY_PROMPT,
 )
 from .config import Config
 from .prefilter import dedup_items, prefilter_items
@@ -55,7 +57,9 @@ from .models import (
     ProcessRequest,
     ProcessResponse,
     ProcessStats,
+    SecurityAlert,
     SummarizeOutput,
+    Urgency,
     UserProfile,
 )
 from .profile import load_profile, profile_to_prompt
@@ -113,11 +117,28 @@ def _fix_parse_error(raw: str, error: Exception):
     return data
 
 
+# Keys whose values are enum variants in the LLM output schemas. Only these
+# get case/space normalized — applying it to free text (titles, URLs,
+# summaries) would mangle them.
+_ENUM_KEYS = frozenset({
+    "urgency",
+    "sentiment",
+    "info_type",
+    "level",
+    "credibility_level",
+    "action",
+    "direction",
+    "entity_type",
+    "depth",
+    "time_decay",
+})
+
+
 def _normalize_enums(obj):
-    """Recursively normalize string values that look like enum variants."""
+    """Recursively normalize values of known enum fields (e.g. "High" -> "high")."""
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if isinstance(v, str):
+            if isinstance(v, str) and k in _ENUM_KEYS:
                 obj[k] = v.strip().lower().replace(" ", "_").replace("-", "_")
             else:
                 _normalize_enums(v)
@@ -161,6 +182,87 @@ def _assess_freshness(ts: datetime) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Security alert extraction — deterministic, no LLM
+# ---------------------------------------------------------------------------
+
+SECURITY_ALERT_MAX_CREDIBILITY = 0.5  # below this an item counts as "low credibility"
+SECURITY_ALERT_LIMIT = 5
+
+# Security-related keywords matched (case-insensitive substring) against
+# topics + title + summary to decide whether an item is security content.
+SECURITY_KEYWORDS: tuple[str, ...] = (
+    "security", "安全",
+    "vulnerability", "vulnerabilities", "漏洞",
+    "cve", "exploit", "漏洞利用",
+    "prompt injection", "提示注入", "jailbreak", "越狱",
+    "breach", "泄露", "leak",
+    "malware", "恶意软件",
+    "attack", "攻击",
+    "phishing", "钓鱼",
+    "ransomware", "勒索",
+    "supply chain", "供应链",
+    "sandbox", "沙箱",
+    "tool misuse", "agent safety", "agent security",
+    "red team", "红队",
+    "backdoor", "后门",
+    "zero-day", "0day",
+    "rce", "xss",
+)
+
+
+def _is_security_related(item: ProcessedItem) -> bool:
+    """Check whether a processed item is security-related via keyword match."""
+    text_parts = [item.original.title]
+    if item.classification:
+        text_parts.extend(item.classification.topics)
+    if item.analysis:
+        text_parts.append(item.analysis.summary_short)
+    haystack = " ".join(text_parts).lower()
+    return any(kw in haystack for kw in SECURITY_KEYWORDS)
+
+
+def extract_security_alerts(
+    items: list[ProcessedItem],
+    max_credibility: float = SECURITY_ALERT_MAX_CREDIBILITY,
+    limit: int = SECURITY_ALERT_LIMIT,
+) -> list[SecurityAlert]:
+    """Select high-urgency but low-credibility security items for quick judgment.
+
+    Deterministic post-processing over pipeline results: an item becomes an
+    alert when it passed the filter, is classified as high urgency, scores
+    below *max_credibility* on credibility, and is security-related (keyword
+    match on topics/title/summary). Alerts are ordered by ascending
+    credibility (most dubious first) and capped at *limit*.
+    """
+    alerts: list[SecurityAlert] = []
+    for pi in items:
+        if not pi.filter_result.passed:
+            continue
+        if pi.classification is None or pi.analysis is None:
+            continue
+        if pi.classification.urgency != Urgency.HIGH:
+            continue
+        cred = pi.analysis.credibility
+        if cred.score >= max_credibility:
+            continue
+        if not _is_security_related(pi):
+            continue
+        alerts.append(SecurityAlert(
+            title=pi.original.title,
+            url=pi.original.url,
+            source=pi.original.source,
+            summary=pi.analysis.summary_short,
+            urgency=pi.classification.urgency.value,
+            credibility_score=cred.score,
+            credibility_level=cred.level,
+            red_flags=list(cred.red_flags),
+            topics=list(pi.classification.topics),
+        ))
+    alerts.sort(key=lambda a: a.credibility_score)
+    return alerts[:limit]
+
+
+# ---------------------------------------------------------------------------
 # Pipeline
 # ---------------------------------------------------------------------------
 
@@ -192,6 +294,10 @@ class Pipeline:
                 budget=arcana.Budget(
                     max_cost_usd=self.config.budget.max_cost_usd,
                     max_tokens=self.config.budget.max_tokens,
+                ),
+                config=arcana.RuntimeConfig(
+                    default_provider=self.config.provider.name,
+                    default_model=self.config.provider.model or None,
                 ),
             )
         return self._runtime
@@ -313,6 +419,13 @@ class Pipeline:
             for j, (proc_idx, _) in enumerate(passed_items):
                 if personalizations and j < len(personalizations):
                     processed[proc_idx].personalization = personalizations[j]
+
+        # Security alerts: deterministic extraction from pipeline results,
+        # attached after the (possibly LLM-merged) briefing is final.
+        if briefing is not None and passed_items:
+            briefing.security_alerts = extract_security_alerts(
+                [processed[idx] for idx, _ in passed_items]
+            )
 
         elapsed_ms = int((time.monotonic() - start) * 1000)
         passed_count = sum(1 for p in processed if p.filter_result.passed)
@@ -647,7 +760,8 @@ class Pipeline:
         "请将它们合并为一份统一的简报。要求：\n"
         "- executive_summary：综合所有批次的核心要点，写成一段连贯的总结\n"
         "- must_read：合并所有必读条目，去重（相同标题的保留描述更完整的）\n"
-        "- topic_insights：合并所有主题洞察，相同主题的合并为一条\n"
+        "- topic_insights：合并所有主题洞察，相同主题的合并为一条，"
+        "并保留并去重各条的 related 相关消息链接（按 url 去重）\n"
         "- key_trends：合并所有关键趋势，去除重复或高度相似的\n"
         "- action_items：合并所有行动建议，去除重复的\n"
         "- skip_summary：合并跳过说明\n"
@@ -714,6 +828,91 @@ class Pipeline:
                 lines.append(f"Content: {clean[:300]}")
             parts.append("\n".join(lines))
         return "\n---\n".join(parts)
+
+    DEEP_ANALYSIS_CONTENT_LIMIT = 12_000  # chars of original content sent to the LLM
+
+    async def deep_analyze(
+        self,
+        *,
+        title: str,
+        source: str,
+        url: str,
+        content: str,
+        topics: list[str] | None = None,
+    ) -> str:
+        """Generate an in-depth markdown analysis for a single item.
+
+        One plain-text LLM call (no structured output) using the full original
+        content plus the user's profile interests for personalization.  Raises
+        RuntimeError when the budget is exhausted or the run fails.
+        """
+        if not self._has_budget():
+            raise RuntimeError("LLM budget exhausted")
+
+        clean = _preprocess_content(content)[: self.DEEP_ANALYSIS_CONTENT_LIMIT]
+        profile_text = profile_to_prompt(self.profile) if self.profile else ""
+        goal_parts = [
+            "请对以下信息条目做深度分析。\n",
+            f"Title: {title}",
+            f"Source: {source}",
+            f"URL: {url}",
+        ]
+        if topics:
+            goal_parts.append(f"Topics: {topics}")
+        if profile_text:
+            goal_parts.append(f"\n## 用户画像\n{profile_text}")
+        goal_parts.append(f"\n## 条目原文\n{clean or '(原文为空，请基于标题与已知背景分析，并明确标注原文缺失)'}")
+        goal = "\n".join(goal_parts)
+
+        result = await self.runtime.run(goal, system=DEEP_ANALYSIS_PROMPT)
+        output = getattr(result, "output", None)
+        # Reasoning models (e.g. MiniMax-M3) may leak inline <think> blocks
+        # into plain-text output — strip them before surfacing to users.
+        text = re.sub(r"<think>.*?</think>", "", str(output or ""), flags=re.S).strip()
+        if not result.success or not text:
+            raise RuntimeError("Deep analysis agent failed")
+        return text
+
+    WEB3_SUMMARY_ITEMS_PER_CATEGORY = 10
+
+    async def web3_summarize(self, categories: dict[str, list[dict]]) -> str:
+        """Generate a markdown summary of recent web3 items by category.
+
+        *categories* maps category key -> list of item dicts (title, source,
+        summary, credibility_score, url), as produced by
+        ``web3.build_web3_overview``.  One plain-text LLM call; raises
+        RuntimeError on budget exhaustion or agent failure.
+        """
+        if not self._has_budget():
+            raise RuntimeError("LLM budget exhausted")
+
+        label_map = {"vuln": "安全漏洞", "chain": "公链", "wallet": "钱包", "tech": "新技术"}
+        sections: list[str] = []
+        for key, label in label_map.items():
+            entries = categories.get(key) or []
+            sections.append(f"## {label}（{len(entries)} 条）")
+            if not entries:
+                sections.append("（本期无条目）")
+                continue
+            for e in entries[: self.WEB3_SUMMARY_ITEMS_PER_CATEGORY]:
+                cred = e.get("credibility_score")
+                cred_txt = f"，可信度 {cred:.0%}" if isinstance(cred, (int, float)) else ""
+                line = f"- [{e.get('source', '?')}] {e.get('title', '')}{cred_txt}"
+                if e.get("summary"):
+                    line += f" — {e['summary'][:120]}"
+                sections.append(line)
+        items_text = "\n".join(sections)
+
+        goal = (
+            "请基于以下近期 web3 信息条目生成「本期 Web3 总结」。\n\n"
+            f"{items_text}"
+        )
+        result = await self.runtime.run(goal, system=WEB3_SUMMARY_PROMPT)
+        output = getattr(result, "output", None)
+        text = re.sub(r"<think>.*?</think>", "", str(output or ""), flags=re.S).strip()
+        if not result.success or not text:
+            raise RuntimeError("Web3 summary agent failed")
+        return text
 
 class AsyncTaskManager:
     """Manages async processing tasks with polling support."""

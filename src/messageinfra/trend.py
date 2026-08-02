@@ -56,6 +56,10 @@ class TrendAnalyzer:
                     max_cost_usd=self.config.budget.max_cost_usd,
                     max_tokens=self.config.budget.max_tokens,
                 ),
+                config=arcana.RuntimeConfig(
+                    default_provider=self.config.provider.name,
+                    default_model=self.config.provider.model or None,
+                ),
             )
         return self._runtime
 

@@ -100,6 +100,13 @@ class Config(BaseModel):
     # Scheduler default fetch interval (minutes). 720 = 12 hours.
     scheduler_interval_minutes: int = 720
 
+    # DeepSeek peak-pricing protection for automatic scheduler runs.  Manual
+    # run_once()/HTTP fetch calls remain immediate by design.
+    deepseek_offpeak_only: bool = False
+    deepseek_peak_windows: str = "09:00-12:00,14:00-18:00"
+    deepseek_peak_guard_minutes: int = Field(default=15, ge=0, le=180)
+    deepseek_peak_resume_buffer_minutes: int = Field(default=5, ge=0, le=60)
+
     # Path to user profile YAML (empty = auto-detect)
     profile_path: str = ""
 
@@ -124,14 +131,16 @@ class Config(BaseModel):
         if env_path and env_path.is_file():
             _load_dotenv(env_path)
 
-        provider_key = os.environ.get("MESSAGEINFRA_API_KEY", "")
-        # Fallback to common provider-specific env vars
-        if not provider_key:
-            for fallback_key in ["DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"]:
-                provider_key = os.environ.get(fallback_key, "")
-                if provider_key:
-                    break
         provider_name = os.environ.get("MESSAGEINFRA_PROVIDER", "deepseek")
+        provider_key = os.environ.get("MESSAGEINFRA_API_KEY", "")
+        if not provider_key:
+            provider_key = os.environ.get(
+                f"{provider_name.strip().upper()}_API_KEY",
+                "",
+            )
+        provider_model = os.environ.get("MESSAGEINFRA_MODEL", "")
+        if not provider_model and provider_name.strip().lower() == "deepseek":
+            provider_model = "deepseek-v4-flash"
         db_path = os.environ.get("MESSAGEINFRA_DB", "messageinfra.db")
 
         extra: dict[str, str] = {}
@@ -155,8 +164,49 @@ class Config(BaseModel):
 
         profile_path = os.environ.get("MESSAGEINFRA_PROFILE", "")
 
+        # Archive settings — overridable via env for containerized deployments
+        if "MESSAGEINFRA_ARCHIVE_RETENTION_DAYS" in os.environ:
+            overrides.setdefault(
+                "archive_retention_days",
+                int(os.environ["MESSAGEINFRA_ARCHIVE_RETENTION_DAYS"]),
+            )
+        if "MESSAGEINFRA_ARCHIVE_DIR" in os.environ:
+            overrides.setdefault("archive_dir", os.environ["MESSAGEINFRA_ARCHIVE_DIR"])
+
+        # DeepSeek's announced peak pricing uses Beijing time.  Keep the
+        # policy opt-in at the library level and let deployments enable it.
+        if "MESSAGEINFRA_DEEPSEEK_OFFPEAK_ONLY" in os.environ:
+            raw = os.environ["MESSAGEINFRA_DEEPSEEK_OFFPEAK_ONLY"].strip().lower()
+            if raw in {"1", "true", "yes", "on"}:
+                enabled = True
+            elif raw in {"0", "false", "no", "off"}:
+                enabled = False
+            else:
+                raise ValueError(
+                    "MESSAGEINFRA_DEEPSEEK_OFFPEAK_ONLY must be a boolean"
+                )
+            overrides.setdefault("deepseek_offpeak_only", enabled)
+        if "MESSAGEINFRA_DEEPSEEK_PEAK_WINDOWS" in os.environ:
+            overrides.setdefault(
+                "deepseek_peak_windows",
+                os.environ["MESSAGEINFRA_DEEPSEEK_PEAK_WINDOWS"],
+            )
+        if "MESSAGEINFRA_DEEPSEEK_PEAK_GUARD_MINUTES" in os.environ:
+            overrides.setdefault(
+                "deepseek_peak_guard_minutes",
+                int(os.environ["MESSAGEINFRA_DEEPSEEK_PEAK_GUARD_MINUTES"]),
+            )
+        if "MESSAGEINFRA_DEEPSEEK_PEAK_RESUME_BUFFER_MINUTES" in os.environ:
+            overrides.setdefault(
+                "deepseek_peak_resume_buffer_minutes",
+                int(os.environ["MESSAGEINFRA_DEEPSEEK_PEAK_RESUME_BUFFER_MINUTES"]),
+            )
         return cls(
-            provider=ProviderConfig(name=provider_name, api_key=provider_key),
+            provider=ProviderConfig(
+                name=provider_name,
+                api_key=provider_key,
+                model=provider_model,
+            ),
             storage=StorageConfig(db_path=db_path),
             extra_providers=extra,
             source_keys=source_keys,

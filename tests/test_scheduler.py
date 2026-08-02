@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from .conftest import make_item, make_processed_item
-from messageinfra.config import Config
+from messageinfra.config import Config, ProviderConfig
 from messageinfra.models import (
     FilterResult,
     InfoItem,
@@ -18,6 +19,7 @@ from messageinfra.models import (
     ProcessResponse,
     ProcessStats,
     TrendReport,
+    UserProfile,
 )
 from messageinfra.scheduler import Scheduler
 
@@ -579,6 +581,163 @@ class TestProperties:
         scheduler = Scheduler()
         assert scheduler.is_running is False
 
+
+class TestDeepSeekPeakPricingPolicy:
+    """Automatic DeepSeek cycles avoid the announced Beijing peak windows."""
+
+    @pytest.fixture
+    def scheduler(self) -> Scheduler:
+        return Scheduler(config=Config(deepseek_offpeak_only=True))
+
+    @pytest.mark.parametrize(
+        ("hour", "minute", "expected"),
+        [
+            (8, 59, False),
+            (9, 0, True),
+            (11, 59, True),
+            (12, 0, False),
+            (13, 59, False),
+            (14, 0, True),
+            (17, 59, True),
+            (18, 0, False),
+        ],
+    )
+    def test_official_peak_boundaries(
+        self, scheduler: Scheduler, hour: int, minute: int, expected: bool
+    ) -> None:
+        now = datetime(2026, 7, 10, hour, minute, tzinfo=ZoneInfo("Asia/Shanghai"))
+        assert scheduler.is_deepseek_peak_pricing(now) is expected
+
+    @pytest.mark.parametrize(
+        ("hour", "minute", "allowed_hour", "allowed_minute"),
+        [
+            (8, 44, 8, 44),
+            (8, 45, 12, 5),
+            (9, 0, 12, 5),
+            (12, 0, 12, 5),
+            (12, 5, 12, 5),
+            (13, 44, 13, 44),
+            (13, 45, 18, 5),
+            (14, 0, 18, 5),
+            (18, 0, 18, 5),
+            (18, 5, 18, 5),
+        ],
+    )
+    def test_guard_and_resume_buffer(
+        self,
+        scheduler: Scheduler,
+        hour: int,
+        minute: int,
+        allowed_hour: int,
+        allowed_minute: int,
+    ) -> None:
+        tz = ZoneInfo("Asia/Shanghai")
+        now = datetime(2026, 7, 10, hour, minute, tzinfo=tz)
+        allowed = scheduler.next_automatic_run_allowed_at(now).astimezone(tz)
+        assert (allowed.hour, allowed.minute) == (allowed_hour, allowed_minute)
+
+    def test_policy_uses_explicit_beijing_timezone(self, scheduler: Scheduler) -> None:
+        # 01:00 UTC is 09:00 Beijing time.
+        now = datetime(2026, 7, 10, 1, 0, tzinfo=timezone.utc)
+        assert scheduler.is_deepseek_peak_pricing(now) is True
+        allowed = scheduler.next_automatic_run_allowed_at(now)
+        assert allowed == datetime(2026, 7, 10, 4, 5, tzinfo=timezone.utc)
+
+    def test_policy_disabled_for_non_deepseek_provider(self) -> None:
+        cfg = Config(
+            provider=ProviderConfig(name="openai"),
+            deepseek_offpeak_only=True,
+        )
+        scheduler = Scheduler(config=cfg)
+        now = datetime(2026, 7, 10, 9, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
+        assert scheduler.deepseek_offpeak_policy_enabled is False
+        assert scheduler.next_automatic_run_allowed_at(now) == now.astimezone(timezone.utc)
+
+    def test_policy_covers_deepseek_fallback(self) -> None:
+        cfg = Config(
+            provider=ProviderConfig(name="openai"),
+            extra_providers={"deepseek": "sk-test"},
+            deepseek_offpeak_only=True,
+        )
+        scheduler = Scheduler(config=cfg)
+        now = datetime(2026, 7, 10, 9, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
+        assert scheduler.deepseek_may_be_used is True
+        assert scheduler.deepseek_offpeak_policy_enabled is True
+        allowed = scheduler.next_automatic_run_allowed_at(now)
+        assert allowed == datetime(2026, 7, 10, 4, 5, tzinfo=timezone.utc)
+
+    def test_naive_datetime_is_rejected(self, scheduler: Scheduler) -> None:
+        with pytest.raises(ValueError, match="timezone-aware"):
+            scheduler.next_automatic_run_allowed_at(datetime(2026, 7, 10, 9, 0))
+
+    def test_overlapping_custom_guards_are_merged(self) -> None:
+        cfg = Config(
+            deepseek_offpeak_only=True,
+            deepseek_peak_guard_minutes=180,
+        )
+        scheduler = Scheduler(config=cfg)
+        now = datetime(2026, 7, 10, 8, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+        allowed = scheduler.next_automatic_run_allowed_at(now)
+        assert allowed == datetime(2026, 7, 10, 10, 5, tzinfo=timezone.utc)
+
+    @pytest.mark.parametrize(
+        "windows",
+        ["", "09:00", "25:00-26:00", "12:00-09:00"],
+    )
+    def test_invalid_peak_windows_fail_fast(self, windows: str) -> None:
+        with pytest.raises(ValueError, match="peak window|clock value|At least"):
+            Scheduler(config=Config(deepseek_peak_windows=windows))
+
+    @pytest.mark.asyncio
+    async def test_scheduled_run_waits_but_manual_method_remains_ungated(
+        self, scheduler: Scheduler
+    ) -> None:
+        scheduler._running = True
+        checks = 0
+
+        def allowed_at(now: datetime) -> datetime:
+            nonlocal checks
+            checks += 1
+            return now + timedelta(hours=1) if checks == 1 else now
+
+        response = _make_response()
+        with (
+            patch.object(scheduler, "next_automatic_run_allowed_at", side_effect=allowed_at),
+            patch.object(scheduler, "_run_once_impl", new_callable=AsyncMock, return_value=response) as impl,
+            patch("messageinfra.scheduler.asyncio.sleep", new_callable=AsyncMock) as sleep,
+        ):
+            result = await scheduler._run_scheduled_once()
+
+        assert result is response
+        sleep.assert_awaited_once()
+        impl.assert_awaited_once()
+        assert scheduler.deferred_reason is None
+
+    @pytest.mark.asyncio
+    async def test_policy_rechecks_after_acquiring_run_lock(
+        self, scheduler: Scheduler
+    ) -> None:
+        scheduler._running = True
+        checks = 0
+
+        def allowed_at(now: datetime) -> datetime:
+            nonlocal checks
+            checks += 1
+            # The first outer check passes, the first in-lock check defers,
+            # and the following outer/in-lock checks pass.
+            return now + timedelta(hours=1) if checks == 2 else now
+
+        response = _make_response()
+        with (
+            patch.object(scheduler, "next_automatic_run_allowed_at", side_effect=allowed_at),
+            patch.object(scheduler, "_run_once_impl", new_callable=AsyncMock, return_value=response) as impl,
+        ):
+            result = await scheduler._run_scheduled_once()
+
+        assert result is response
+        assert checks == 4
+        impl.assert_awaited_once()
+
     @pytest.mark.asyncio
     async def test_run_count_increments(self, tmp_db_path: str) -> None:
         """run_count increases by 1 after each run_once()."""
@@ -744,7 +903,7 @@ class TestConstruction:
 
     def test_default_topics(self) -> None:
         scheduler = Scheduler()
-        assert scheduler._topics == ["tech", "ai"]
+        assert scheduler._topics == ["ai", "tech", "agent_safety", "china", "web3", "world_model"]
 
     def test_custom_topics(self) -> None:
         scheduler = Scheduler(topics=["finance", "crypto"])
@@ -1005,15 +1164,22 @@ class TestDigestEdgeCases:
 
 def _make_fake_datetime(fixed_now: datetime) -> type:
     """Return a datetime subclass where ``now()`` returns *fixed_now* for
-    naive calls and falls through to the real ``datetime.now(tz)`` for
-    timezone-aware calls (used by ``datetime.now(timezone.utc)``)."""
+    naive calls and the same instant converted for timezone-aware calls.
+
+    Existing daily-summary tests express *fixed_now* in Beijing local time.
+    """
     _real_datetime = datetime
+    fixed_aware = (
+        fixed_now.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+        if fixed_now.tzinfo is None
+        else fixed_now
+    )
 
     class _FakeDT(_real_datetime):
         @classmethod
         def now(cls, tz=None):
             if tz is not None:
-                return _real_datetime.now(tz)
+                return fixed_aware.astimezone(tz)
             return fixed_now
 
     return _FakeDT
@@ -1442,13 +1608,14 @@ class TestEmptyTopics:
     async def test_scheduler_empty_topics(self, tmp_db_path: str) -> None:
         """Scheduler with topics=[] falls back to defaults due to `or` semantics.
 
-        The constructor uses ``topics or ["tech", "ai"]``, so an empty list
-        is treated as falsy and replaced with defaults.  run_once() still
-        works even if the registry returns no sources for those topics.
+        The constructor uses ``topics or [<defaults>]``, so an empty list is
+        treated as falsy and replaced with defaults.  run_once() still works
+        even if the registry returns no sources for those topics.
         """
+        default_topics = ["ai", "tech", "agent_safety", "china", "web3", "world_model"]
         scheduler = Scheduler(topics=[], storage_path=tmp_db_path)
         # Empty list is falsy — defaults kick in
-        assert scheduler._topics == ["tech", "ai"]
+        assert scheduler._topics == default_topics
 
         with (
             patch.object(scheduler._registry, "by_topics", return_value=[]) as mock_by_topics,
@@ -1456,8 +1623,142 @@ class TestEmptyTopics:
         ):
             result = await scheduler.run_once()
 
-        mock_by_topics.assert_called_once_with(["tech", "ai"])
+        mock_by_topics.assert_called_once_with(default_topics)
         mock_process.assert_not_awaited()
         assert result.status == "completed"
         assert result.stats.total == 0
         assert scheduler.run_count == 1
+
+
+class TestAsyncManualFetch:
+    """trigger_manual / manual_task_status lifecycle and stage tracking."""
+
+    async def _wait_done(self, scheduler, task_id, tries=200):
+        for _ in range(tries):
+            record = scheduler.manual_task_status(task_id)
+            if record["status"] != "running":
+                return record
+            await asyncio.sleep(0.05)
+        return scheduler.manual_task_status(task_id)
+
+    async def test_trigger_manual_completes(self, tmp_db_path: str) -> None:
+        scheduler = Scheduler(topics=[], storage_path=tmp_db_path)
+        with patch.object(scheduler._registry, "by_topics", return_value=[]):
+            task_id = scheduler.trigger_manual()
+            assert task_id is not None
+            record = await self._wait_done(scheduler, task_id)
+
+        assert record["status"] == "completed"
+        assert record["stats"]["total"] == 0
+        assert record["finished_at"] is not None
+        assert record["stage"] == "idle"
+
+    async def test_trigger_manual_busy_returns_none(self, tmp_db_path: str) -> None:
+        scheduler = Scheduler(topics=[], storage_path=tmp_db_path)
+        await scheduler._run_lock.acquire()
+        try:
+            assert scheduler.trigger_manual() is None
+        finally:
+            scheduler._run_lock.release()
+
+    async def test_trigger_manual_running_task_blocks_second(self, tmp_db_path: str) -> None:
+        scheduler = Scheduler(topics=[], storage_path=tmp_db_path)
+
+        async def _slow_once():
+            await asyncio.sleep(0.3)
+            from messageinfra.models import ProcessResponse, ProcessStats
+            return ProcessResponse(status="completed", stats=ProcessStats(total=0))
+
+        with patch.object(scheduler, "run_once", side_effect=_slow_once):
+            first = scheduler.trigger_manual()
+            assert first is not None
+            assert scheduler.trigger_manual() is None  # second submit rejected
+            await self._wait_done(scheduler, first)
+
+    async def test_trigger_manual_error_captured(self, tmp_db_path: str) -> None:
+        scheduler = Scheduler(topics=[], storage_path=tmp_db_path)
+        with patch.object(
+            scheduler._registry, "by_topics", side_effect=RuntimeError("boom")
+        ):
+            task_id = scheduler.trigger_manual()
+            record = await self._wait_done(scheduler, task_id)
+
+        assert record["status"] == "error"
+        assert "boom" in record["error"]
+        assert record["finished_at"] is not None
+
+    async def test_manual_task_status_unknown(self, tmp_db_path: str) -> None:
+        scheduler = Scheduler(storage_path=tmp_db_path)
+        assert scheduler.manual_task_status("nope") is None
+
+    async def test_in_progress_and_stage_properties(self, tmp_db_path: str) -> None:
+        scheduler = Scheduler(storage_path=tmp_db_path)
+        assert scheduler.in_progress is False
+        assert scheduler.current_stage == "idle"
+        await scheduler._run_lock.acquire()
+        try:
+            assert scheduler.in_progress is True
+        finally:
+            scheduler._run_lock.release()
+        assert scheduler.in_progress is False
+
+
+class TestPrefilterBeforeTruncation:
+    @pytest.mark.asyncio
+    async def test_later_topic_items_survive_batch_cap(self, tmp_db_path: str) -> None:
+        """Items from later topics (e.g. web3) must not be starved by the
+        head-cut when they are relevant to the profile."""
+        ai_items = [
+            make_item(source="ai", content=f"generic tech {i}", title=f"Tech {i}")
+            for i in range(60)
+        ]
+        web3_items = [
+            make_item(source="web3", content="ethereum 公链 主网升级", title="Ethereum 主网升级")
+        ]
+        source = _make_source(items=ai_items + web3_items)
+        scheduler = Scheduler(config=Config(max_batch_size=10), storage_path=tmp_db_path)
+        scheduler._pipeline.profile = UserProfile(
+            interests=[{"topic": "Web3 公链 钱包 区块链", "weight": 0.7}]
+        )
+
+        captured: dict = {}
+
+        async def fake_process(request, feedback_examples=None):
+            captured["items"] = request.items
+            return _make_response(n_items=0)
+
+        with (
+            patch.object(scheduler._registry, "by_topics", return_value=[source]),
+            patch.object(scheduler._pipeline, "process", new_callable=AsyncMock, side_effect=fake_process),
+            patch.object(scheduler._storage, "save_batch", new_callable=AsyncMock, return_value=0),
+            patch.object(scheduler._storage, "existing_hashes", new_callable=AsyncMock, return_value=set()),
+            patch.object(scheduler._storage, "memory_set", new_callable=AsyncMock),
+        ):
+            await scheduler.run_once()
+
+        assert len(captured["items"]) == 10
+        assert any(i.source == "web3" for i in captured["items"])
+
+    @pytest.mark.asyncio
+    async def test_no_profile_keeps_fetch_order(self, tmp_db_path: str) -> None:
+        """Without a profile, truncation keeps the original fetch order."""
+        items = [make_item(source="s", content=f"c {i}", title=f"T{i}") for i in range(20)]
+        source = _make_source(items=items)
+        scheduler = Scheduler(config=Config(max_batch_size=5), storage_path=tmp_db_path)
+
+        captured: dict = {}
+
+        async def fake_process(request, feedback_examples=None):
+            captured["items"] = request.items
+            return _make_response(n_items=0)
+
+        with (
+            patch.object(scheduler._registry, "by_topics", return_value=[source]),
+            patch.object(scheduler._pipeline, "process", new_callable=AsyncMock, side_effect=fake_process),
+            patch.object(scheduler._storage, "save_batch", new_callable=AsyncMock, return_value=0),
+            patch.object(scheduler._storage, "existing_hashes", new_callable=AsyncMock, return_value=set()),
+            patch.object(scheduler._storage, "memory_set", new_callable=AsyncMock),
+        ):
+            await scheduler.run_once()
+
+        assert [i.title for i in captured["items"]] == [f"T{i}" for i in range(5)]

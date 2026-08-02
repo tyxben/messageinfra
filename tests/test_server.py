@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -421,6 +422,10 @@ class TestFetchEndpoint:
         mock_scheduler = MagicMock()
         mock_scheduler.is_running = True
         mock_scheduler.run_once = AsyncMock(return_value=mock_response)
+        mock_scheduler._config = Config()
+        mock_scheduler.deepseek_may_be_used = True
+        mock_scheduler.deepseek_offpeak_policy_enabled = False
+        mock_scheduler.is_deepseek_peak_pricing = MagicMock(return_value=False)
         srv._scheduler = mock_scheduler
 
         resp = await client.post("/api/v1/fetch")
@@ -430,6 +435,32 @@ class TestFetchEndpoint:
         assert data["total"] == 5
         assert data["filtered_in"] == 3
         assert data["processing_time_ms"] == 120
+        assert data["pricing_warning"] is None
+
+    async def test_fetch_warns_during_deepseek_peak_pricing(self, client):
+        """Manual fetch remains available but reports potential peak pricing."""
+        import messageinfra.server as srv
+
+        mock_response = MagicMock()
+        mock_response.stats.total = 2
+        mock_response.stats.filtered_in = 1
+        mock_response.stats.processing_time_ms = 50
+
+        mock_scheduler = MagicMock()
+        mock_scheduler.is_running = True
+        mock_scheduler.run_once = AsyncMock(return_value=mock_response)
+        mock_scheduler._config = Config()
+        mock_scheduler.deepseek_may_be_used = True
+        mock_scheduler.is_deepseek_peak_pricing = MagicMock(return_value=True)
+        srv._scheduler = mock_scheduler
+
+        resp = await client.post("/api/v1/fetch")
+
+        assert resp.status_code == 200
+        assert resp.json()["pricing_warning"] == (
+            "manual_run_during_deepseek_peak_pricing"
+        )
+        mock_scheduler.run_once.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
@@ -1589,6 +1620,149 @@ class TestSourcesEndpoint:
         assert data["generated_at"] is None
 
 
+class TestItemDetailEndpoint:
+    """Tests for GET /api/v1/item/{item_id}."""
+
+    async def test_item_detail_returns_404_when_missing(self, client):
+        """A missing item id yields 404."""
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.get_item = AsyncMock(return_value=None)
+        srv._storage = mock_storage
+
+        resp = await client.get("/api/v1/item/does-not-exist")
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == "Item not found"
+
+    async def test_item_detail_returns_expected_keys(self, client):
+        """A found item returns 200 with the agreed snake_case contract."""
+        import messageinfra.server as srv
+
+        record = {
+            "id": "item-1",
+            "title": "Detail Title",
+            "url": "https://example.com/a",
+            "source": "机器之心",
+            "processed_at": "2026-06-01T00:00:00+00:00",
+            "urgency": "high",
+            "topics": ["ai", "china"],
+            "summary_short": "short summary",
+            "filter_score": 0.91,
+            "credibility_score": 0.77,
+            "info_type": "news",
+            "sentiment": "positive",
+            "priority": 1,
+            "action": "must_read",
+            "opinion": "worth it",
+            "connection": "ties to your work",
+            "cluster_id": "c7",
+            "relevance_score": 0.8,
+            "original": {
+                "content": "full body text",
+                "title": "Detail Title",
+                "url": "https://example.com/a",
+                "summary_long": "a much longer summary",
+                "entities": [{"text": "Acme", "entity_type": "org"}],
+                "intent": "inform",
+            },
+        }
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.get_item = AsyncMock(return_value=record)
+        mock_storage.find_by_cluster = AsyncMock(return_value=[
+            {"id": "item-1", "title": "Detail Title", "source": "机器之心", "summary": "short summary"},
+            {"id": "item-2", "title": "Sibling", "source": "量子位", "summary": "x"},
+        ])
+        srv._storage = mock_storage
+
+        resp = await client.get("/api/v1/item/item-1")
+        assert resp.status_code == 200
+        data = resp.json()
+
+        # Core contract keys.
+        for key in (
+            "id", "title", "url", "source", "processed_at", "urgency",
+            "topics", "summary", "filter_score", "credibility_score",
+            "info_type", "sentiment", "priority", "action", "opinion",
+            "connection", "cluster_id",
+        ):
+            assert key in data, f"missing key: {key}"
+
+        assert data["id"] == "item-1"
+        assert data["topics"] == ["ai", "china"]
+        # Long summary preferred over summary_short.
+        assert data["summary"] == "a much longer summary"
+        assert data["credibility_score"] == 0.77
+        # Optional richer fields surfaced from original payload.
+        assert data["entities"] == [{"text": "Acme", "entity_type": "org"}]
+        assert data["intent"] == "inform"
+        # Cluster siblings, excluding the item itself.
+        assert "related" in data
+        related_ids = {r["id"] for r in data["related"]}
+        assert related_ids == {"item-2"}
+
+    async def test_item_detail_falls_back_to_short_summary(self, client):
+        """When no long summary exists, summary_short is used."""
+        import messageinfra.server as srv
+
+        record = {
+            "id": "item-9",
+            "title": "T",
+            "url": "",
+            "source": "rss",
+            "processed_at": "2026-06-01T00:00:00+00:00",
+            "urgency": "low",
+            "topics": [],
+            "summary_short": "fallback summary",
+            "filter_score": 0.5,
+            "credibility_score": 0.5,
+            "info_type": "other",
+            "sentiment": "neutral",
+            "priority": 3,
+            "action": "skim",
+            "opinion": "",
+            "connection": "",
+            "cluster_id": "",
+            "relevance_score": 0.0,
+            "original": {"content": "body"},
+        }
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.get_item = AsyncMock(return_value=record)
+        srv._storage = mock_storage
+
+        resp = await client.get("/api/v1/item/item-9")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["summary"] == "fallback summary"
+        # No cluster_id → no related query, no related key.
+        assert "related" not in data
+        mock_storage.find_by_cluster.assert_not_awaited()
+
+    async def test_item_detail_requires_auth_when_key_set(self, client, monkeypatch):
+        """With a server key configured, the endpoint requires the bearer token."""
+        import messageinfra.server as srv
+
+        mock_storage = AsyncMock()
+        mock_storage.open = AsyncMock()
+        mock_storage.close = AsyncMock()
+        mock_storage.get_item = AsyncMock(return_value=None)
+        srv._storage = mock_storage
+
+        monkeypatch.setenv("MESSAGEINFRA_SERVER_KEY", "secret-key")
+
+        unauth = await client.get("/api/v1/item/whatever")
+        assert unauth.status_code == 401
+        mock_storage.get_item.assert_not_awaited()
+
+
 class TestSchedulerStatusEndpoint:
     async def test_scheduler_status(self, client):
         """GET /api/v1/scheduler returns correct structure."""
@@ -1603,8 +1777,18 @@ class TestSchedulerStatusEndpoint:
         mock_scheduler.is_running = False
         mock_scheduler.run_count = 3
         mock_scheduler.last_run_at = None
+        mock_scheduler.next_run_at = None
+        mock_scheduler.deferred_until = None
+        mock_scheduler.deferred_reason = None
         mock_scheduler._topics = ["ai", "tech"]
         mock_scheduler._interval_minutes = 120
+        mock_scheduler.deepseek_offpeak_policy_enabled = True
+        mock_scheduler.deepseek_may_be_used = True
+        mock_scheduler.is_deepseek_peak_pricing = MagicMock(return_value=False)
+        mock_scheduler.next_automatic_run_allowed_at = MagicMock(
+            return_value=datetime(2000, 1, 1, tzinfo=timezone.utc)
+        )
+        mock_scheduler._config = Config(deepseek_offpeak_only=True)
         srv._scheduler = mock_scheduler
 
         resp = await client.get("/api/v1/scheduler")
@@ -1615,6 +1799,13 @@ class TestSchedulerStatusEndpoint:
         assert data["last_run_at"] is None
         assert data["topics"] == ["ai", "tech"]
         assert data["interval_minutes"] == 120
+        assert data["deepseek_offpeak_only"] is True
+        assert data["deepseek_offpeak_policy_active"] is True
+        assert data["deepseek_may_be_used"] is True
+        assert data["deepseek_peak_pricing_active"] is False
+        assert data["deepseek_protected_window_active"] is False
+        assert data["next_run_at"] is None
+        assert data["manual_runs_bypass_peak_policy"] is True
 
     async def test_scheduler_status_with_last_run(self, client):
         """GET /api/v1/scheduler includes ISO timestamp when last_run_at is set."""
@@ -1631,8 +1822,18 @@ class TestSchedulerStatusEndpoint:
         mock_scheduler.is_running = True
         mock_scheduler.run_count = 7
         mock_scheduler.last_run_at = ts
+        mock_scheduler.next_run_at = ts
+        mock_scheduler.deferred_until = ts
+        mock_scheduler.deferred_reason = "deepseek_peak_pricing"
         mock_scheduler._topics = ["crypto"]
         mock_scheduler._interval_minutes = 60
+        mock_scheduler.deepseek_offpeak_policy_enabled = True
+        mock_scheduler.deepseek_may_be_used = True
+        mock_scheduler.is_deepseek_peak_pricing = MagicMock(return_value=True)
+        mock_scheduler.next_automatic_run_allowed_at = MagicMock(
+            return_value=datetime(2099, 1, 1, tzinfo=timezone.utc)
+        )
+        mock_scheduler._config = Config(deepseek_offpeak_only=True)
         srv._scheduler = mock_scheduler
 
         resp = await client.get("/api/v1/scheduler")
@@ -1640,6 +1841,10 @@ class TestSchedulerStatusEndpoint:
         data = resp.json()
         assert data["is_running"] is True
         assert data["last_run_at"] == ts.isoformat()
+        assert data["next_run_at"] == ts.isoformat()
+        assert data["deferred_until"] == ts.isoformat()
+        assert data["deferred_reason"] == "deepseek_peak_pricing"
+        assert data["deepseek_protected_window_active"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -1917,3 +2122,338 @@ class TestProfileEndpoints:
         # New dimensions get their defaults filled in.
         assert reloaded["depth"] == "balanced"
         assert reloaded["time_decay"] == "normal"
+
+
+# ---------------------------------------------------------------------------
+# Web3 overview endpoint + page
+# ---------------------------------------------------------------------------
+
+
+class TestWeb3Endpoints:
+    async def test_web3_overview_groups_items(self, client):
+        import messageinfra.server as srv
+        mock_storage = AsyncMock()
+        mock_storage.items_in_window = AsyncMock(return_value=[
+            {
+                "id": "1", "title": "Ethereum mainnet upgrade activates",
+                "url": "https://blog.ethereum.org/1", "source": "Ethereum Blog",
+                "urgency": "high", "topics": ["ethereum"], "summary": "主网升级",
+                "filter_score": 0.9, "credibility_score": 0.9,
+                "processed_at": "2026-07-29T00:00:00+00:00",
+            },
+            {
+                "id": "2", "title": "DeFi protocol exploited for $2M",
+                "url": "https://decrypt.co/2", "source": "Decrypt",
+                "urgency": "high", "topics": ["defi"], "summary": "协议被攻击",
+                "filter_score": 0.9, "credibility_score": 0.3,
+                "processed_at": "2026-07-29T00:00:00+00:00",
+            },
+            {
+                "id": "3", "title": "Quarterly earnings report",
+                "url": "https://reuters.com/3", "source": "Reuters",
+                "urgency": "low", "topics": ["finance"], "summary": "财报",
+                "filter_score": 0.5, "credibility_score": 0.8,
+                "processed_at": "2026-07-29T00:00:00+00:00",
+            },
+        ])
+        srv._storage = mock_storage
+
+        resp = await client.get("/api/v1/web3")
+        assert resp.status_code == 200
+        data = resp.json()
+
+        assert data["total"] == 2
+        assert data["counts"]["chain"] == 1
+        assert data["counts"]["vuln"] == 1
+        assert data["counts"]["wallet"] == 0
+
+        chain_item = data["categories"]["chain"][0]
+        assert chain_item["detail"] is True
+        assert chain_item["source"] == "Ethereum Blog"
+        assert chain_item["url"] == "https://blog.ethereum.org/1"
+
+        vuln_item = data["categories"]["vuln"][0]
+        assert vuln_item["credibility_score"] == 0.3
+
+    async def test_web3_overview_empty(self, client):
+        import messageinfra.server as srv
+        mock_storage = AsyncMock()
+        mock_storage.items_in_window = AsyncMock(return_value=[])
+        srv._storage = mock_storage
+
+        resp = await client.get("/api/v1/web3?hours=24")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total"] == 0
+        assert data["hours"] == 24
+        assert data["categories"] == {"vuln": [], "chain": [], "wallet": [], "tech": []}
+
+    async def test_web3_page_served(self, client):
+        resp = await client.get("/web3")
+        assert resp.status_code == 200
+        assert "Web3" in resp.text
+
+
+# ---------------------------------------------------------------------------
+# Async fetch endpoints
+# ---------------------------------------------------------------------------
+
+
+class TestFetchAsyncEndpoint:
+    @staticmethod
+    def _mock_scheduler(**kw):
+        mock = MagicMock()
+        mock.is_running = True
+        mock.deepseek_may_be_used = False
+        mock._config = Config()
+        for k, v in kw.items():
+            setattr(mock, k, v)
+        return mock
+
+    async def test_fetch_async_submits_task(self, client):
+        import messageinfra.server as srv
+        srv._scheduler = self._mock_scheduler(
+            trigger_manual=MagicMock(return_value="tid123")
+        )
+        resp = await client.post("/api/v1/fetch/async")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["task_id"] == "tid123"
+        assert data["status"] == "running"
+        assert data["pricing_warning"] is None
+
+    async def test_fetch_async_conflict_when_busy(self, client):
+        import messageinfra.server as srv
+        srv._scheduler = self._mock_scheduler(
+            trigger_manual=MagicMock(return_value=None)
+        )
+        resp = await client.post("/api/v1/fetch/async")
+        assert resp.status_code == 409
+
+    async def test_fetch_async_scheduler_not_running(self, client):
+        import messageinfra.server as srv
+        srv._scheduler = self._mock_scheduler(is_running=False)
+        resp = await client.post("/api/v1/fetch/async")
+        assert resp.status_code == 503
+
+    async def test_fetch_status_running(self, client):
+        import messageinfra.server as srv
+        record = {
+            "task_id": "tid123", "status": "running", "stage": "process",
+            "started_at": "2026-07-29T10:00:00+00:00", "finished_at": None,
+            "stats": None, "error": None,
+        }
+        srv._scheduler = self._mock_scheduler(
+            manual_task_status=MagicMock(return_value=record)
+        )
+        resp = await client.get("/api/v1/fetch/status/tid123")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "running"
+        assert data["stage"] == "process"
+
+    async def test_fetch_status_unknown_task(self, client):
+        import messageinfra.server as srv
+        srv._scheduler = self._mock_scheduler(
+            manual_task_status=MagicMock(return_value=None)
+        )
+        resp = await client.get("/api/v1/fetch/status/nope")
+        assert resp.status_code == 404
+
+    async def test_scheduler_status_includes_progress_fields(self, client):
+        import messageinfra.server as srv
+        mock_scheduler = self._mock_scheduler(
+            in_progress=True,
+            current_stage="process",
+            run_count=3,
+            last_run_at=None,
+            next_run_at=None,
+            deferred_until=None,
+            deferred_reason=None,
+            deepseek_offpeak_policy_enabled=False,
+        )
+        mock_scheduler._topics = ["ai"]
+        mock_scheduler._interval_minutes = 720
+        srv._scheduler = mock_scheduler
+        resp = await client.get("/api/v1/scheduler")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["in_progress"] is True
+        assert data["stage"] == "process"
+
+
+# ---------------------------------------------------------------------------
+# Deep analysis endpoint
+# ---------------------------------------------------------------------------
+
+
+class TestDeepAnalyzeEndpoint:
+    @staticmethod
+    def _storage_with_item():
+        mock_storage = AsyncMock()
+        mock_storage.get_item = AsyncMock(return_value={
+            "id": "it1",
+            "title": "Ethereum upgrade",
+            "url": "https://e.com/1",
+            "source": "Ethereum Blog",
+            "topics": ["ethereum"],
+            "original": {"title": "Ethereum upgrade", "url": "https://e.com/1",
+                         "content": "完整正文"},
+        })
+        mock_storage.memory_get = AsyncMock(return_value=None)
+        mock_storage.memory_set = AsyncMock()
+        return mock_storage
+
+    async def test_unknown_item_404(self, client):
+        import messageinfra.server as srv
+        mock_storage = AsyncMock()
+        mock_storage.get_item = AsyncMock(return_value=None)
+        srv._storage = mock_storage
+
+        resp = await client.post("/api/v1/item/nope/analyze")
+        assert resp.status_code == 404
+
+    async def test_cache_hit_skips_pipeline(self, client):
+        import messageinfra.server as srv
+        mock_storage = self._storage_with_item()
+        mock_storage.memory_get = AsyncMock(
+            return_value='{"item_id": "it1", "analysis": "缓存的分析", "generated_at": "2026-07-29T00:00:00+00:00"}'
+        )
+        srv._storage = mock_storage
+        mock_pipeline = MagicMock()
+        mock_pipeline.deep_analyze = AsyncMock()
+        srv._pipeline = mock_pipeline
+
+        resp = await client.post("/api/v1/item/it1/analyze")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["cached"] is True
+        assert data["analysis"] == "缓存的分析"
+        mock_pipeline.deep_analyze.assert_not_called()
+
+    async def test_miss_calls_pipeline_and_caches(self, client):
+        import messageinfra.server as srv
+        mock_storage = self._storage_with_item()
+        srv._storage = mock_storage
+        mock_pipeline = MagicMock()
+        mock_pipeline.deep_analyze = AsyncMock(return_value="## 核心详解\n新生成的分析")
+        srv._pipeline = mock_pipeline
+
+        resp = await client.post("/api/v1/item/it1/analyze")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["cached"] is False
+        assert "新生成的分析" in data["analysis"]
+        mock_pipeline.deep_analyze.assert_called_once()
+        kwargs = mock_pipeline.deep_analyze.call_args.kwargs
+        assert kwargs["content"] == "完整正文"
+        assert kwargs["title"] == "Ethereum upgrade"
+        # Cached under deep_analysis:{item_id}
+        cache_calls = [c for c in mock_storage.memory_set.call_args_list
+                       if c.args[0] == "deep_analysis:it1"]
+        assert len(cache_calls) == 1
+
+    async def test_fresh_bypasses_cache(self, client):
+        import messageinfra.server as srv
+        mock_storage = self._storage_with_item()
+        mock_storage.memory_get = AsyncMock(
+            return_value='{"item_id": "it1", "analysis": "旧分析", "generated_at": "x"}'
+        )
+        srv._storage = mock_storage
+        mock_pipeline = MagicMock()
+        mock_pipeline.deep_analyze = AsyncMock(return_value="新分析")
+        srv._pipeline = mock_pipeline
+
+        resp = await client.post("/api/v1/item/it1/analyze?fresh=true")
+        assert resp.status_code == 200
+        assert resp.json()["analysis"] == "新分析"
+        mock_pipeline.deep_analyze.assert_called_once()
+
+    async def test_pipeline_failure_502(self, client):
+        import messageinfra.server as srv
+        mock_storage = self._storage_with_item()
+        srv._storage = mock_storage
+        mock_pipeline = MagicMock()
+        mock_pipeline.deep_analyze = AsyncMock(side_effect=RuntimeError("llm down"))
+        srv._pipeline = mock_pipeline
+
+        resp = await client.post("/api/v1/item/it1/analyze")
+        assert resp.status_code == 502
+
+
+# ---------------------------------------------------------------------------
+# Web3 summary endpoint
+# ---------------------------------------------------------------------------
+
+
+class TestWeb3SummaryEndpoint:
+    _WEB3_ITEMS = [
+        {"id": "1", "title": "DeFi protocol exploited", "url": "https://x.co/1",
+         "source": "SlowMist", "urgency": "high", "topics": ["defi"],
+         "summary": "协议被攻击", "filter_score": 0.9, "credibility_score": 0.3,
+         "processed_at": "2026-07-30T00:00:00+00:00"},
+    ]
+
+    async def test_cache_hit(self, client):
+        import messageinfra.server as srv
+        mock_storage = AsyncMock()
+        mock_storage.memory_get = AsyncMock(
+            return_value='{"available": true, "summary": "缓存总结", "generated_at": "x", "items_total": 5, "counts": {}}'
+        )
+        srv._storage = mock_storage
+
+        resp = await client.get("/api/v1/web3/summary")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["cached"] is True
+        assert data["summary"] == "缓存总结"
+
+    async def test_generates_and_caches(self, client):
+        import messageinfra.server as srv
+        mock_storage = AsyncMock()
+        mock_storage.memory_get = AsyncMock(return_value=None)
+        mock_storage.items_in_window = AsyncMock(return_value=self._WEB3_ITEMS)
+        mock_storage.memory_set = AsyncMock()
+        srv._storage = mock_storage
+        mock_pipeline = MagicMock()
+        mock_pipeline.web3_summarize = AsyncMock(return_value="## 概览\n新总结")
+        srv._pipeline = mock_pipeline
+
+        resp = await client.get("/api/v1/web3/summary")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is True
+        assert "新总结" in data["summary"]
+        assert data["cached"] is False
+        cache_calls = [c for c in mock_storage.memory_set.call_args_list
+                       if c.args[0] == "web3_summary"]
+        assert len(cache_calls) == 1
+
+    async def test_empty_items_returns_unavailable(self, client):
+        import messageinfra.server as srv
+        mock_storage = AsyncMock()
+        mock_storage.memory_get = AsyncMock(return_value=None)
+        mock_storage.items_in_window = AsyncMock(return_value=[])
+        srv._storage = mock_storage
+        mock_pipeline = MagicMock()
+        mock_pipeline.web3_summarize = AsyncMock()
+        srv._pipeline = mock_pipeline
+
+        resp = await client.get("/api/v1/web3/summary")
+        assert resp.status_code == 200
+        assert resp.json()["available"] is False
+        mock_pipeline.web3_summarize.assert_not_called()
+
+    async def test_fresh_regenerates(self, client):
+        import messageinfra.server as srv
+        mock_storage = AsyncMock()
+        mock_storage.memory_get = AsyncMock(return_value='{"available": true, "summary": "旧"}')
+        mock_storage.items_in_window = AsyncMock(return_value=self._WEB3_ITEMS)
+        mock_storage.memory_set = AsyncMock()
+        srv._storage = mock_storage
+        mock_pipeline = MagicMock()
+        mock_pipeline.web3_summarize = AsyncMock(return_value="新")
+        srv._pipeline = mock_pipeline
+
+        resp = await client.get("/api/v1/web3/summary?fresh=true")
+        assert resp.json()["summary"] == "新"

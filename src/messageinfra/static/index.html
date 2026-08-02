@@ -7,74 +7,130 @@
 <script src="/static/echarts.min.js"></script>
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
-:root{--bg:#f5f6fa;--card:#fff;--text:#1a1a2e;--muted:#6b7280;--accent:#4f46e5;--accent-light:#eef2ff;--red:#ef4444;--amber:#f59e0b;--green:#22c55e;--shadow:0 1px 3px rgba(0,0,0,.08),0 1px 2px rgba(0,0,0,.06);--radius:12px}
-body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Segoe UI",sans-serif;background:var(--bg);color:var(--text);line-height:1.6;min-height:100vh}
-.header{background:var(--card);border-bottom:1px solid #e5e7eb;padding:16px 24px;display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;z-index:10}
-.header h1{font-size:20px;font-weight:700;color:var(--accent)}
-.header-right{display:flex;align-items:center;gap:16px;font-size:13px;color:var(--muted)}
-.status-badge{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:20px;font-size:12px;font-weight:500}
-.status-badge .dot{width:8px;height:8px;border-radius:50%}
-.status-ok{background:#ecfdf5;color:#065f46}.status-ok .dot{background:var(--green)}
-.status-degraded{background:#fffbeb;color:#92400e}.status-degraded .dot{background:var(--amber)}
-.status-offline{background:#fef2f2;color:#991b1b}.status-offline .dot{background:var(--red)}
-.main{max-width:1200px;margin:0 auto;padding:24px}
-.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-bottom:24px}
-.stat-card{background:var(--card);border-radius:var(--radius);padding:20px;box-shadow:var(--shadow)}
-.stat-card .label{font-size:13px;color:var(--muted);margin-bottom:4px}
-.stat-card .value{font-size:28px;font-weight:700}
-.stat-card .sub{font-size:12px;color:var(--muted);margin-top:4px}
-.two-col{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:24px}
-.charts-row{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:24px}
-.panel{background:var(--card);border-radius:var(--radius);padding:20px;box-shadow:var(--shadow)}
-.panel h3{font-size:15px;font-weight:600;margin-bottom:16px;color:var(--text)}
-.topic-row{display:flex;align-items:center;margin-bottom:10px;font-size:13px}
-.topic-row .name{width:100px;flex-shrink:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.topic-row .bar-wrap{flex:1;height:22px;background:#f3f4f6;border-radius:6px;margin:0 10px;overflow:hidden}
-.topic-row .bar{height:100%;background:var(--accent);border-radius:6px;transition:width .5s ease;min-width:2px}
-.topic-row .count{width:36px;text-align:right;color:var(--muted);font-size:12px}
-.topic-row .dir{width:20px;text-align:center;font-size:14px}
-.source-row{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #f3f4f6;font-size:13px}
+:root{
+  --text:#26282e;--muted:#6f7580;--muted-strong:#3f4450;
+  --accent:#0d9488;--accent-2:#0284c7;
+  --grad:linear-gradient(135deg,#0d9488,#0284c7);
+  --red:#dc2626;--amber:#d97706;--green:#059669;
+  --glass:#ffffff;--glass-2:#f5f3ed;
+  --border:#e3ded2;--border-strong:#cfc9ba;
+  --shadow:0 1px 2px rgba(60,54,40,.06);
+  --glow:0 0 0 1px rgba(13,148,136,.3);
+  --radius:8px;--radius-sm:6px;
+}
+body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Segoe UI",sans-serif;color:var(--text);font-size:13px;line-height:1.6;min-height:100vh;
+  background:#f4f2ec;-webkit-font-smoothing:antialiased}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:rgba(38,40,46,.16);border-radius:8px;border:2px solid transparent;background-clip:padding-box}
+::-webkit-scrollbar-thumb:hover{background:rgba(13,148,136,.45);background-clip:padding-box}
+
+/* ---- App shell: sidebar ---- */
+.sidebar{position:fixed;top:0;left:0;bottom:0;width:216px;background:var(--glass);border-right:1px solid var(--border);
+  display:flex;flex-direction:column;padding:18px 12px;z-index:30;overflow-y:auto}
+.brand{font-size:15px;font-weight:700;padding:0 8px 14px;border-bottom:1px solid var(--border);margin-bottom:12px}
+.brand .sub{display:block;font-size:11px;color:var(--muted);font-weight:400;margin-top:2px}
+.side-label{font-size:10px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);padding:0 8px;margin:4px 0 6px}
+.side-nav{display:flex;flex-direction:column;gap:2px;margin-bottom:14px}
+.side-nav a{padding:7px 10px;border-radius:6px;color:var(--muted-strong);text-decoration:none;font-size:13px;font-weight:500;transition:all .15s}
+.side-nav a:hover{background:var(--glass-2);color:var(--text)}
+.side-nav a.active{background:rgba(13,148,136,.1);color:#0f766e;font-weight:600}
+.side-sec{display:flex;flex-direction:column;gap:1px;flex:1}
+.side-sec a{padding:5px 10px;border-radius:6px;color:var(--muted);text-decoration:none;font-size:12px;transition:all .15s}
+.side-sec a:hover{background:var(--glass-2);color:var(--text)}
+.side-foot{border-top:1px solid var(--border);padding-top:12px;margin-top:12px;display:flex;flex-direction:column;gap:8px;font-size:11px;color:var(--muted)}
+@media(max-width:900px){.sidebar{position:static;width:100%;flex-direction:row;flex-wrap:wrap;align-items:center;padding:10px 14px;border-right:none;border-bottom:1px solid var(--border)}.brand{border:none;padding:0 10px 0 0;margin:0}.side-label{display:none}.side-nav{flex-direction:row;margin:0}.side-sec{display:none}.side-foot{border:none;margin:0 0 0 auto;padding:0;flex-direction:row;align-items:center}}
+/* ---- Top toolbar ---- */
+.header{padding:0 24px;display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;z-index:20;height:52px;
+  background:rgba(244,242,236,.92);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+  border-bottom:1px solid var(--border)}
+.header h1{font-size:15px;font-weight:700;letter-spacing:-.01em;color:var(--text)}
+.header h1 .sub{font-weight:400;color:var(--muted);margin-left:10px;font-size:12px}
+.header-right{display:flex;align-items:center;gap:14px;font-size:12px;color:var(--muted)}
+.header-right a{color:var(--muted-strong);text-decoration:none;padding:4px 12px;border-radius:6px;font-size:12px;border:1px solid transparent}
+.header-right a:hover{color:var(--accent);border-color:var(--border-strong);background:var(--glass)}
+.status-badge{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:6px;font-size:11px;font-weight:500;border:1px solid transparent}
+.status-badge .dot{width:6px;height:6px;border-radius:50%}
+.status-ok{background:#ecfdf5;color:#059669;border-color:rgba(5,150,105,.25)}.status-ok .dot{background:var(--green)}
+.status-degraded{background:#fffbeb;color:#b45309;border-color:rgba(217,119,6,.25)}.status-degraded .dot{background:var(--amber)}
+.status-offline{background:#fef2f2;color:#dc2626;border-color:rgba(220,38,38,.25)}.status-offline .dot{background:var(--red)}
+.main{max-width:1200px;margin:0;padding:20px 24px 40px;margin-left:216px}
+/* ---- Metric strip ---- */
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:0;margin-bottom:20px;background:var(--glass);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);overflow:hidden}
+.stat-card{padding:14px 18px;cursor:pointer;position:relative;border-left:1px solid var(--border);transition:background .15s}
+.stat-card:first-child{border-left:none}
+.stat-card:hover{background:var(--glass-2)}
+.stat-card .label{font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin-bottom:4px;display:flex;align-items:center;gap:6px}
+.stat-card .value{font-size:24px;font-weight:700;letter-spacing:-.02em;color:var(--text);line-height:1.2;font-variant-numeric:tabular-nums}
+.stat-card .value.danger{color:var(--red)}
+.stat-card .value.warn{color:var(--amber)}
+.stat-card .sub{font-size:11px;color:var(--muted);margin-top:4px;line-height:1.4}
+.info-dot{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;border-radius:50%;border:1px solid var(--border-strong);color:var(--muted);font-size:9px;font-weight:700;cursor:help;background:var(--glass)}
+.two-col{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:20px}
+.charts-row{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:20px}
+/* ---- Panels ---- */
+.panel{background:var(--glass);border:1px solid var(--border);border-radius:var(--radius);padding:18px 20px;box-shadow:var(--shadow)}
+.panel h3{font-size:13px;font-weight:700;color:var(--text);display:flex;align-items:center;gap:8px;margin:0 0 14px;padding-bottom:10px;border-bottom:1px solid var(--border);letter-spacing:.01em}
+.topic-row{display:flex;align-items:center;margin-bottom:8px;font-size:12px}
+.topic-row .name{width:100px;flex-shrink:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted-strong)}
+.topic-row .bar-wrap{flex:1;height:18px;background:var(--glass-2);border-radius:4px;margin:0 10px;overflow:hidden}
+.topic-row .bar{height:100%;background:var(--accent);border-radius:4px;transition:width .5s ease;min-width:2px;opacity:.85}
+.topic-row .count{width:36px;text-align:right;color:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
+.topic-row .dir{width:20px;text-align:center;font-size:13px}
+.source-row{display:flex;justify-content:space-between;align-items:center;padding:7px 8px;border-bottom:1px solid var(--border);font-size:12px;cursor:pointer;border-radius:4px;transition:background .15s}
 .source-row:last-child{border-bottom:none}
-.source-row .cnt{font-weight:600;color:var(--accent)}
-.emerging-section{margin-bottom:24px}
+.source-row:hover{background:var(--glass-2)}
+.source-row .cnt{font-weight:600;color:var(--accent);font-variant-numeric:tabular-nums}
+.emerging-section{margin-bottom:20px}
 .emerging-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}
-.emerging-card{background:var(--card);border-radius:var(--radius);padding:16px;box-shadow:var(--shadow);border-left:3px solid var(--accent)}
-.emerging-card .topic{font-weight:600;font-size:14px;margin-bottom:6px}
-.emerging-card .growth{color:var(--accent);font-weight:700;font-size:18px}
-.emerging-card .meta{font-size:12px;color:var(--muted);margin-top:4px}
-.items-section{margin-bottom:24px}
-.items-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px}
-.items-header h3{font-size:15px;font-weight:600}
-.filter-btns{display:flex;gap:6px}
-.fbtn{padding:4px 12px;border:1px solid #e5e7eb;border-radius:20px;background:var(--card);cursor:pointer;font-size:12px;transition:all .2s}
-.fbtn.active,.fbtn:hover{background:var(--accent);color:#fff;border-color:var(--accent)}
-.item-card{background:var(--card);border-radius:var(--radius);padding:16px 20px;box-shadow:var(--shadow);margin-bottom:12px}
-.item-top{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:8px}
-.item-title{font-weight:600;font-size:14px;flex:1;margin-right:12px}
+.emerging-card{background:var(--glass);border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:var(--radius-sm);padding:12px 14px;box-shadow:var(--shadow);cursor:pointer;transition:border-color .15s,background .15s}
+.emerging-card:hover{border-color:var(--border-strong);background:var(--glass-2)}
+.emerging-card .topic{font-weight:600;font-size:13px;margin-bottom:4px}
+.emerging-card .growth{font-weight:700;font-size:16px;color:var(--accent);font-variant-numeric:tabular-nums}
+.emerging-card .meta{font-size:11px;color:var(--muted);margin-top:3px}
+.items-section{margin-bottom:20px}
+.items-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;gap:12px;flex-wrap:wrap}
+.items-header h3{font-size:13px;font-weight:700}
+.filter-btns{display:flex;gap:6px;flex-wrap:wrap}
+.fbtn{padding:4px 12px;border:1px solid var(--border-strong);border-radius:6px;background:var(--glass);color:var(--muted-strong);cursor:pointer;font-size:12px;transition:all .15s}
+.fbtn:hover{border-color:var(--accent);color:var(--accent)}
+.fbtn.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+.item-card{background:var(--glass);border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px 16px;box-shadow:var(--shadow);margin-bottom:8px;cursor:pointer;transition:border-color .15s,background .15s;position:relative}
+.item-card:hover{border-color:var(--border-strong);background:#fcfbf8}
+.item-top{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:6px}
+.item-title{font-weight:600;font-size:13px;flex:1;margin-right:12px;line-height:1.5}
 .item-title a{color:var(--text);text-decoration:none}
 .item-title a:hover{color:var(--accent);text-decoration:underline}
-.item-badges{display:flex;gap:6px;flex-shrink:0}
-.badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:500}
-.badge-src{background:#f3f4f6;color:var(--muted)}
-.badge-high{background:#fef2f2;color:var(--red)}
+.item-badges{display:flex;gap:5px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end}
+.badge{display:inline-block;padding:1px 7px;border-radius:4px;font-size:10px;font-weight:600;white-space:nowrap;letter-spacing:.02em}
+.badge-src{background:var(--glass-2);color:var(--muted-strong);border:1px solid var(--border)}
+.badge-high{background:#fef2f2;color:#dc2626}
 .badge-medium{background:#fffbeb;color:#b45309}
-.badge-low{background:#ecfdf5;color:#065f46}
+.badge-low{background:#ecfdf5;color:#059669}
 .badge-pick{background:var(--accent);color:#fff}
-.badge-relevant{background:var(--accent-light);color:var(--accent)}
-.item-summary{font-size:13px;color:#4b5563;margin-bottom:8px;line-height:1.5}
-.item-footer{display:flex;justify-content:space-between;align-items:center}
-.item-tags{display:flex;gap:4px;flex-wrap:wrap}
-.tag{font-size:11px;padding:1px 6px;border-radius:4px;background:var(--accent-light);color:var(--accent)}
-.item-score{font-size:11px;color:var(--muted);margin-left:4px}
+.badge-relevant{background:rgba(13,148,136,.1);color:#0f766e}
+.cred-badge{display:inline-block;padding:1px 7px;border-radius:4px;font-size:10px;font-weight:600;white-space:nowrap}
+.cred-good{background:#ecfdf5;color:#059669}
+.cred-mid{background:#fffbeb;color:#b45309}
+.cred-bad{background:#fef2f2;color:#dc2626}
+.item-summary{font-size:12px;color:var(--muted-strong);margin-bottom:6px;line-height:1.55}
+.item-footer{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.item-tags{display:flex;gap:4px;flex-wrap:wrap;align-items:center}
+.tag{font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(13,148,136,.08);color:#0f766e}
+.item-score{font-size:11px;color:var(--muted);margin-left:4px;font-variant-numeric:tabular-nums}
+.item-time{font-size:11px;color:var(--muted)}
+.item-detail-hint{font-size:11px;color:var(--accent);opacity:0;transition:opacity .2s;white-space:nowrap}
+.item-card:hover .item-detail-hint{opacity:1}
 .item-feedback{display:flex;gap:6px;margin-left:8px}
-.item-feedback .fbtn{padding:3px 10px;font-size:11px}
+.item-feedback .fbtn{padding:2px 9px;font-size:11px}
 .item-feedback .fbtn.active{background:var(--accent);color:#fff;border-color:var(--accent)}
 .item-feedback .fbtn:disabled{cursor:default;opacity:.7}
-.item-feedback .fbtn:disabled:hover{background:var(--card);color:inherit;border-color:#e5e7eb}
+.item-feedback .fbtn:disabled:hover{background:var(--glass);color:var(--muted-strong);border-color:var(--border-strong)}
 .item-feedback .fbtn.active:disabled:hover{background:var(--accent);color:#fff;border-color:var(--accent)}
 .search-box{display:flex;gap:6px;align-items:center}
-.search-box input{padding:5px 12px;border:1px solid #e5e7eb;border-radius:20px;font-size:12px;outline:none;width:180px;background:var(--card);color:var(--text)}
-.search-box input:focus{border-color:var(--accent)}
+.search-box input{padding:5px 12px;border:1px solid var(--border-strong);border-radius:6px;font-size:12px;outline:none;width:180px;background:var(--glass);color:var(--text);transition:border-color .15s,box-shadow .15s}
+.search-box input::placeholder{color:var(--muted)}
+.search-box input:focus{border-color:var(--accent);box-shadow:0 0 0 2px rgba(13,148,136,.15)}
 .search-note{font-size:12px;color:var(--muted);margin-bottom:12px}
 .search-note a{color:var(--accent);cursor:pointer;text-decoration:none;margin-left:8px}
 .search-note a:hover{text-decoration:underline}
@@ -87,99 +143,172 @@ body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans G
 .source-row .src-time{color:var(--muted);font-size:11px}
 .source-health-list{max-height:360px;overflow-y:auto}
 .loading{text-align:center;padding:60px;color:var(--muted)}
-.spinner{width:32px;height:32px;border:3px solid #e5e7eb;border-top-color:var(--accent);border-radius:50%;animation:spin .8s linear infinite;margin:0 auto 12px}
+.spinner{width:28px;height:28px;border:3px solid var(--glass-2);border-top-color:var(--accent);border-radius:50%;animation:spin .8s linear infinite;margin:0 auto 12px}
 @keyframes spin{to{transform:rotate(360deg)}}
-.empty{text-align:center;padding:40px;color:var(--muted);font-size:14px}
-.error-banner{background:#fef2f2;color:var(--red);padding:10px 16px;border-radius:8px;margin-bottom:16px;font-size:13px;display:none}
+.empty{text-align:center;padding:40px;color:var(--muted);font-size:13px}
+.error-banner{background:#fef2f2;color:#dc2626;border:1px solid rgba(220,38,38,.3);padding:9px 14px;border-radius:6px;margin-bottom:16px;font-size:12px;display:none}
 .load-more-wrap{text-align:center;padding:16px}
-.load-more-wrap .fbtn{padding:8px 24px;font-size:13px}
-.scheduler-bar{background:var(--card);border-radius:var(--radius);padding:14px 20px;box-shadow:var(--shadow);margin-bottom:24px;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;font-size:13px}
-.sched-left{display:flex;align-items:center;gap:8px;font-weight:500}
-.sched-dot{width:8px;height:8px;border-radius:50%;background:var(--green);animation:pulse 2s ease-in-out infinite}
+.load-more-wrap .fbtn{padding:7px 22px;font-size:12px}
+/* ---- Scheduler bar ---- */
+.scheduler-bar{background:var(--glass);border:1px solid var(--border);border-radius:var(--radius);padding:10px 16px;box-shadow:var(--shadow);margin-bottom:20px;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;font-size:12px}
+.sched-left{display:flex;align-items:center;gap:8px;font-weight:600;font-size:12px}
+.sched-dot{width:7px;height:7px;border-radius:50%;background:var(--green);animation:pulse 2s ease-in-out infinite}
 .sched-dot.stopped{background:var(--red);animation:none}
-@keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
-.sched-mid{display:flex;gap:20px;flex-wrap:wrap;color:var(--muted)}
-.sched-mid strong{color:var(--text);font-weight:600}
-.sched-right{color:var(--muted);font-size:12px}
-.sched-topics{padding:3px 10px;background:var(--accent-light);color:var(--accent);border-radius:12px;font-weight:500}
-.daily-digest{background:linear-gradient(135deg,#fef3c7 0%,#fef9c3 100%);border-left:4px solid var(--amber)}
-.daily-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}
-.daily-header h3{font-size:17px;color:#92400e;margin:0}
-.daily-date{font-size:13px;font-weight:400;color:var(--muted);margin-left:8px}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+.sched-mid{display:flex;gap:18px;flex-wrap:wrap;color:var(--muted)}
+.sched-mid strong{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums}
+.sched-right{color:var(--muted);font-size:12px;display:flex;align-items:center}
+.sched-topics{padding:2px 9px;background:rgba(13,148,136,.08);color:#0f766e;border-radius:4px;font-weight:500;font-size:11px}
+/* ---- Daily digest ---- */
+.daily-digest{border-left:3px solid var(--accent)}
+.daily-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}
+.daily-header h3{font-size:14px;color:var(--text);margin:0;border:none;padding:0}
+.daily-date{font-size:12px;font-weight:400;color:var(--muted);margin-left:8px}
 .daily-meta{font-size:11px;color:var(--muted)}
-.daily-summary{font-size:14px;line-height:1.8;margin-bottom:18px;color:#451a03;background:rgba(255,255,255,.5);padding:14px;border-radius:8px}
-.daily-grid{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-bottom:16px}
-.daily-col h4{font-size:13px;font-weight:600;color:#92400e;margin-bottom:8px}
-.daily-list{list-style:none;padding:0;font-size:13px;color:#451a03}
-.daily-list li{padding:6px 0;line-height:1.5;border-bottom:1px solid rgba(146,64,14,.1)}
+.daily-summary{font-size:13px;line-height:1.75;margin-bottom:16px;color:var(--muted-strong);background:var(--glass-2);border:1px solid var(--border);padding:12px 14px;border-radius:6px}
+.daily-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px;margin-bottom:14px}
+.daily-col h4{font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin-bottom:8px}
+.daily-list{list-style:none;padding:0;font-size:12px;color:var(--muted-strong)}
+.daily-list li{padding:5px 0;line-height:1.5;border-bottom:1px solid var(--border);overflow-wrap:anywhere}
 .daily-list li:last-child{border-bottom:none}
-.daily-list a{color:#7c2d12;text-decoration:none;font-weight:500}
+.daily-list a{color:var(--accent);text-decoration:none;font-weight:500}
 .daily-list a:hover{text-decoration:underline}
-.profile-panel{border-top:3px solid var(--accent)}
-.profile-summary{cursor:pointer;font-weight:600;font-size:15px;display:flex;justify-content:space-between;align-items:center;padding:4px 0;list-style:none}
+/* ---- Profile ---- */
+.profile-panel{border-top:2px solid var(--accent)}
+.profile-summary{cursor:pointer;font-weight:600;font-size:13px;display:flex;justify-content:space-between;align-items:center;padding:2px 0;list-style:none}
 .profile-summary::-webkit-details-marker{display:none}
-.profile-summary::before{content:'▶';display:inline-block;margin-right:8px;transition:transform .2s;font-size:11px;color:var(--muted)}
+.profile-summary::before{content:'▶';display:inline-block;margin-right:8px;transition:transform .2s;font-size:10px;color:var(--muted)}
 details[open] .profile-summary::before{transform:rotate(90deg)}
 .profile-hint{font-size:12px;font-weight:400;color:var(--muted)}
-.profile-content{padding-top:16px}
+.profile-content{padding-top:14px}
 .interests-list{display:flex;flex-direction:column;gap:0;margin-bottom:16px}
-.interest-card{background:#f9fafb;border:1px solid #e5e7eb;border-radius:10px;padding:14px;margin-bottom:12px}
-.interest-header{display:flex;gap:10px;align-items:center;margin-bottom:12px}
-.interest-topic{flex:1;padding:7px 10px;border:1px solid #e5e7eb;border-radius:6px;font-size:14px;font-weight:500;background:var(--card)}
-.interest-topic:focus{outline:none;border-color:var(--accent)}
+.interest-card{background:var(--glass-2);border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px 14px;margin-bottom:10px}
+.interest-header{display:flex;gap:10px;align-items:center;margin-bottom:10px}
+.interest-topic{flex:1;padding:6px 10px;border:1px solid var(--border-strong);border-radius:6px;font-size:13px;font-weight:500;background:var(--glass);color:var(--text)}
+.interest-topic:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 2px rgba(13,148,136,.15)}
 .interest-weight-group{display:flex;align-items:center;gap:8px;min-width:170px}
 .interest-weight-slider{flex:1;accent-color:var(--accent);cursor:pointer}
-.interest-weight-val{font-size:13px;font-weight:600;color:var(--accent);min-width:40px;text-align:right}
-.interest-card .remove-btn{width:30px;height:30px;border:1px solid #e5e7eb;border-radius:6px;background:var(--card);cursor:pointer;font-size:18px;color:var(--red);line-height:1;padding:0}
+.interest-weight-val{font-size:12px;font-weight:600;color:var(--accent);min-width:40px;text-align:right;font-variant-numeric:tabular-nums}
+.interest-card .remove-btn{width:28px;height:28px;border:1px solid var(--border-strong);border-radius:6px;background:var(--glass);cursor:pointer;font-size:16px;color:var(--red);line-height:1;padding:0}
 .interest-card .remove-btn:hover{background:#fef2f2;border-color:var(--red)}
-.interest-dim-row{display:flex;align-items:flex-start;gap:12px;margin-bottom:10px}
+.interest-dim-row{display:flex;align-items:flex-start;gap:12px;margin-bottom:8px}
 .interest-dim-row:last-child{margin-bottom:0}
 .interest-dim-radios{display:grid;grid-template-columns:1fr 1fr;gap:16px}
 .dim-block{display:flex;align-items:center;gap:10px}
-.dim-label{font-size:12px;color:var(--muted);min-width:64px;font-weight:500;padding-top:4px}
+.dim-label{font-size:11px;color:var(--muted);min-width:64px;font-weight:600;padding-top:4px;text-transform:uppercase;letter-spacing:.03em}
 .chip-group,.radio-group{display:flex;gap:6px;flex-wrap:wrap;flex:1}
-.chip{padding:4px 12px;border-radius:14px;border:1px solid #e5e7eb;background:var(--card);font-size:12px;cursor:pointer;color:var(--muted);transition:all .15s;user-select:none}
+.chip{padding:3px 11px;border-radius:6px;border:1px solid var(--border-strong);background:var(--glass);font-size:11px;cursor:pointer;color:var(--muted);transition:all .15s;user-select:none}
 .chip:hover{border-color:var(--accent);color:var(--accent)}
 .chip.active{background:var(--accent);color:#fff;border-color:var(--accent)}
-.radio-pill{padding:4px 14px;border-radius:14px;border:1px solid #e5e7eb;background:var(--card);font-size:12px;cursor:pointer;color:var(--muted);user-select:none}
-.radio-pill.active{background:var(--accent-light);color:var(--accent);border-color:var(--accent);font-weight:600}
-.chip-input-wrap{flex:1;display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:4px;border:1px solid #e5e7eb;border-radius:8px;background:var(--card);min-height:32px}
+.radio-pill{padding:3px 12px;border-radius:6px;border:1px solid var(--border-strong);background:var(--glass);font-size:11px;cursor:pointer;color:var(--muted);user-select:none}
+.radio-pill.active{background:rgba(13,148,136,.1);color:#0f766e;border-color:var(--accent);font-weight:600}
+.chip-input-wrap{flex:1;display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:4px;border:1px solid var(--border-strong);border-radius:6px;background:var(--glass);min-height:30px}
 .source-chips{display:contents}
-.source-chip{padding:3px 10px;background:var(--accent-light);color:var(--accent);border-radius:12px;font-size:12px;display:inline-flex;align-items:center;gap:6px}
+.source-chip{padding:2px 9px;background:rgba(13,148,136,.08);color:#0f766e;border-radius:4px;font-size:11px;display:inline-flex;align-items:center;gap:6px}
 .source-chip .x{cursor:pointer;font-weight:700;opacity:.6}
 .source-chip .x:hover{opacity:1}
-.source-input{border:none;outline:none;background:transparent;font-size:12px;padding:4px 8px;flex:1;min-width:120px}
-.interest-note{width:100%;padding:6px 10px;border:1px solid transparent;background:#fff;border-radius:6px;font-size:12px;color:var(--muted)}
-.interest-note:focus{outline:none;border-color:#e5e7eb;color:var(--text)}
-.interests-actions{display:flex;align-items:center;gap:12px;padding-top:12px;border-top:1px solid #f3f4f6}
+.source-input{border:none;outline:none;background:transparent;font-size:12px;padding:3px 8px;flex:1;min-width:120px;color:var(--text)}
+.source-input::placeholder{color:var(--muted)}
+.interest-note{width:100%;padding:5px 9px;border:1px solid transparent;background:var(--glass-2);border-radius:6px;font-size:12px;color:var(--muted)}
+.interest-note:focus{outline:none;border-color:var(--border-strong);color:var(--text);background:var(--glass)}
+.interests-actions{display:flex;align-items:center;gap:12px;padding-top:12px;border-top:1px solid var(--border)}
 .fbtn-primary{background:var(--accent);color:#fff;border-color:var(--accent)}
-.fbtn-primary:hover{background:#3730a3}
+.fbtn-primary:hover{filter:brightness(1.06);color:#fff}
 .profile-status{font-size:12px}
 .profile-status.success{color:var(--green)}
 .profile-status.error{color:var(--red)}
 .profile-meta{font-size:11px;color:var(--muted);margin-top:8px;text-align:right}
-@media(max-width:900px){.stats{grid-template-columns:repeat(2,1fr)}.two-col{grid-template-columns:1fr}.charts-row{grid-template-columns:1fr}}
-@media(max-width:700px){.scheduler-bar{flex-direction:column;align-items:flex-start}.daily-grid{grid-template-columns:1fr}.interest-header{flex-wrap:wrap}.interest-weight-group{order:3;width:100%;min-width:0}.interest-dim-radios{grid-template-columns:1fr}.dim-label{min-width:0}}
-@media(max-width:600px){.stats{grid-template-columns:1fr}.header{flex-direction:column;gap:8px;align-items:flex-start}}
+/* ---- Detail modal ---- */
+.modal-backdrop{position:fixed;inset:0;z-index:100;display:none;align-items:flex-start;justify-content:center;padding:40px 16px;overflow-y:auto;
+  background:rgba(38,36,32,.4);backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px)}
+.modal-backdrop.open{display:flex;animation:fadeIn .15s ease}
+@keyframes fadeIn{from{opacity:0}to{opacity:1}}
+.modal{width:100%;max-width:680px;background:#fff;border:1px solid var(--border-strong);border-radius:10px;box-shadow:0 16px 48px rgba(60,54,40,.2);
+  padding:22px 24px;position:relative;animation:modalIn .18s cubic-bezier(.16,.84,.44,1)}
+@keyframes modalIn{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+.modal-close{position:absolute;top:12px;right:12px;width:28px;height:28px;border-radius:6px;border:1px solid var(--border-strong);background:var(--glass);color:var(--muted-strong);font-size:16px;line-height:1;cursor:pointer;transition:all .15s;display:flex;align-items:center;justify-content:center}
+.modal-close:hover{background:#fef2f2;color:#dc2626;border-color:var(--red)}
+.modal-title{font-size:16px;font-weight:700;letter-spacing:-.01em;line-height:1.45;margin:0 36px 6px 0}
+.modal-title a{color:var(--text);text-decoration:none}
+.modal-title a:hover{color:var(--accent)}
+.modal-sub{font-size:11px;color:var(--muted);margin-bottom:16px;display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.modal-sub .badge-src{padding:1px 7px;border-radius:4px}
+.risk-row{display:flex;gap:12px;align-items:flex-start;padding:10px 12px;border-radius:6px;margin-bottom:8px;border:1px solid var(--border);background:var(--glass-2)}
+.risk-row .risk-icon{font-size:16px;line-height:1.3;flex-shrink:0}
+.risk-row .risk-body{flex:1;min-width:0}
+.risk-row .risk-head{font-size:12px;font-weight:700;margin-bottom:3px;display:flex;align-items:center;gap:8px}
+.risk-row .risk-desc{font-size:11px;color:var(--muted-strong);line-height:1.5}
+.risk-cred-good{border-color:rgba(5,150,105,.3);background:rgba(5,150,105,.05)}
+.risk-cred-mid{border-color:rgba(217,119,6,.3);background:rgba(217,119,6,.05)}
+.risk-cred-bad{border-color:rgba(220,38,38,.35);background:rgba(220,38,38,.05)}
+.risk-urg-high{border-color:rgba(220,38,38,.3)}
+.risk-urg-medium{border-color:rgba(217,119,6,.3)}
+.risk-meter{height:4px;border-radius:2px;background:rgba(38,40,46,.1);overflow:hidden;margin-top:6px}
+.risk-meter > span{display:block;height:100%;border-radius:2px}
+.modal-section{margin-bottom:14px}
+.modal-section-label{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin-bottom:6px}
+.modal-summary{font-size:13px;line-height:1.7;color:var(--text)}
+.modal-para{font-size:12px;line-height:1.7;color:var(--muted-strong)}
+.modal-chips{display:flex;gap:5px;flex-wrap:wrap}
+.modal-chip{font-size:11px;padding:2px 9px;border-radius:4px;background:rgba(13,148,136,.08);color:#0f766e;border:1px solid var(--border)}
+.modal-chip.entity{background:rgba(2,132,199,.08);color:#0369a1}
+.modal-rows{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px}
+.modal-kv{padding:8px 10px;border-radius:6px;background:var(--glass-2);border:1px solid var(--border)}
+.modal-kv .k{font-size:10px;color:var(--muted);margin-bottom:2px;text-transform:uppercase;letter-spacing:.04em}
+.modal-kv .v{font-size:12px;color:var(--text);font-weight:600;word-break:break-word}
+.modal-feedback{display:flex;gap:8px;align-items:center;margin-top:16px;padding-top:14px;border-top:1px solid var(--border)}
+.modal-feedback .fb-label{font-size:12px;color:var(--muted);margin-right:4px}
+.modal-loading{text-align:center;padding:50px 20px;color:var(--muted)}
+.modal-related{display:flex;flex-direction:column;gap:5px}
+.modal-related-item{font-size:12px;padding:7px 9px;border-radius:6px;background:var(--glass-2);border:1px solid var(--border);cursor:pointer;transition:all .15s;color:var(--muted-strong)}
+.modal-related-item:hover{border-color:var(--accent);color:var(--text)}
+/* ---- Main + rail layout ---- */
+.layout{display:grid;grid-template-columns:minmax(0,2fr) minmax(300px,1fr);gap:20px;margin-bottom:20px}
+.col-main,.col-rail{display:flex;flex-direction:column;gap:20px;min-width:0}
+.bottom-grid{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+@media(max-width:1000px){.layout{grid-template-columns:1fr}.bottom-grid{grid-template-columns:1fr}}
+@media(max-width:900px){.stats{grid-template-columns:repeat(2,1fr)}.stat-card:nth-child(3){border-left:none}.stat-card{border-top:1px solid var(--border)}.stat-card:nth-child(-n+2){border-top:none}.two-col{grid-template-columns:1fr}.charts-row{grid-template-columns:1fr}}
+@media(max-width:700px){.scheduler-bar{flex-direction:column;align-items:flex-start}.daily-grid{grid-template-columns:1fr}.interest-header{flex-wrap:wrap}.interest-weight-group{order:3;width:100%;min-width:0}.interest-dim-radios{grid-template-columns:1fr}.dim-label{min-width:0}.modal{padding:16px}.modal-backdrop{padding:16px 8px}}
+@media(max-width:900px){.main{margin-left:0}}
+@media(max-width:600px){.stats{grid-template-columns:1fr}.stat-card{border-left:none;border-top:1px solid var(--border)}.stat-card:first-child{border-top:none}.header{flex-direction:column;gap:6px;align-items:flex-start;height:auto;padding:10px 16px}.items-header{flex-direction:column;align-items:stretch}}
 </style>
 </head>
 <body>
-<div class="header">
-  <h1>&#x1F4E1; 信息雷达</h1>
-  <div class="header-right">
-    <span id="refresh-time">加载中...</span>
-    <span id="health-badge" class="status-badge status-offline"><span class="dot"></span>连接中</span>
+<nav class="sidebar">
+  <div class="brand">信息雷达<span class="sub">个人情报中心</span></div>
+  <div class="side-label">页面</div>
+  <div class="side-nav">
+    <a href="/dashboard" class="active">概览</a>
+    <a href="/web3">Web3 学习雷达</a>
   </div>
-</div>
+  <div class="side-label">本页导航</div>
+  <div class="side-sec">
+    <a href="#daily-digest-section">今日早报</a>
+    <a href="#briefing-section">今日简报</a>
+    <a href="#sec-timeline">信息时间线</a>
+    <a href="#items-section">最新信息</a>
+    <a href="#sec-urgency">紧急度分布</a>
+    <a href="#sec-topics">热门话题</a>
+    <a href="#sec-sources">来源分布</a>
+    <a href="#emerging-section">新兴话题</a>
+    <a href="#heatmap-section">话题热力图</a>
+    <a href="#sec-srchealth">数据源状态</a>
+    <a href="#profile-section">兴趣设置</a>
+  </div>
+  <div class="side-foot">
+    <span id="health-badge" class="status-badge status-offline"><span class="dot"></span>连接中</span>
+    <span id="refresh-time">加载中...</span>
+  </div>
+</nav>
 <div class="main">
   <div id="error-banner" class="error-banner"></div>
   <div id="loading" class="loading"><div class="spinner"></div>正在加载数据...</div>
   <div id="content" style="display:none">
     <div class="stats">
-      <div class="stat-card"><div class="label">总信息量</div><div class="value" id="s-total">0</div><div class="sub">过去 24 小时</div></div>
-      <div class="stat-card"><div class="label">通过筛选</div><div class="value" id="s-passed">0</div><div class="sub" id="s-passed-sub">有效信息</div></div>
-      <div class="stat-card"><div class="label">高紧急度</div><div class="value" id="s-urgent" style="color:var(--red)">0</div><div class="sub">需要关注</div></div>
-      <div class="stat-card"><div class="label">活跃来源</div><div class="value" id="s-sources" style="color:var(--accent)">0</div><div class="sub">数据源</div></div>
+      <div class="stat-card" id="stat-total" title="点击查看全部信息" onclick="statShowAll()"><div class="label">总信息量</div><div class="value" id="s-total">0</div><div class="sub">过去 24 小时 · 点击看全部</div></div>
+      <div class="stat-card" id="stat-cred" title="可信度低于 40% 的信息，建议交叉验证后再采信" onclick="statShowLowCred()"><div class="label">高危存疑 <span class="info-dot" title="经可信度分析，这些信息来源/内容可信度较低（&lt;40%），建议交叉验证。点击只看这些。">?</span></div><div class="value danger" id="s-lowcred">0</div><div class="sub">可信度 &lt; 40% · 点击筛选</div></div>
+      <div class="stat-card" id="stat-urgent" title="高紧急度信息，时效性强或影响面大" onclick="statShowHighUrgency()"><div class="label">高紧急度</div><div class="value warn" id="s-urgent">0</div><div class="sub">需尽快关注 · 点击筛选</div></div>
+      <div class="stat-card" id="stat-sources" title="点击查看来源分布与数据源状态" onclick="statShowSources()"><div class="label">活跃来源</div><div class="value" id="s-sources">0</div><div class="sub">数据源 · 点击查看</div></div>
     </div>
     <div id="scheduler-bar" class="scheduler-bar">
       <div class="sched-left">
@@ -199,62 +328,87 @@ details[open] .profile-summary::before{transform:rotate(90deg)}
         <span class="fetch-note" id="fetch-note"></span>
       </div>
     </div>
+    <div class="layout">
+      <div class="col-main">
     <div id="daily-digest-section" class="panel daily-digest" style="display:none;margin-bottom:24px">
       <div class="daily-header">
-        <h3>&#x2600;&#xFE0F; 今日早报 <span id="daily-date" class="daily-date"></span></h3>
+        <h3>今日早报 <span id="daily-date" class="daily-date"></span></h3>
         <span class="daily-meta" id="daily-meta"></span>
       </div>
       <div id="daily-summary" class="daily-summary"></div>
       <div class="daily-grid">
         <div class="daily-col">
-          <h4>&#x1F4CC; 必读 (<span id="daily-mustread-count">0</span>)</h4>
+          <h4>必读 (<span id="daily-mustread-count">0</span>)</h4>
           <ul id="daily-mustread" class="daily-list"></ul>
         </div>
         <div class="daily-col">
-          <h4>&#x1F4A1; 主题洞察</h4>
+          <h4>主题洞察</h4>
           <ul id="daily-insights" class="daily-list"></ul>
         </div>
       </div>
       <div class="daily-grid">
         <div class="daily-col">
-          <h4>&#x1F4C8; 关键趋势</h4>
+          <h4>关键趋势</h4>
           <ul id="daily-trends" class="daily-list"></ul>
         </div>
         <div class="daily-col">
-          <h4>&#x2705; 行动建议</h4>
+          <h4>行动建议</h4>
           <ul id="daily-actions" class="daily-list"></ul>
         </div>
       </div>
     </div>
-    <div id="briefing-section" class="panel" style="margin-bottom:24px;display:none">
-      <h3>&#x1F4DD; 今日简报</h3>
-      <div id="briefing-summary" style="font-size:14px;line-height:1.8;margin-bottom:16px;color:#374151"></div>
+    <div id="briefing-section" class="panel" style="display:none">
+      <h3>今日简报</h3>
+      <div id="briefing-summary" style="font-size:14px;line-height:1.8;margin-bottom:16px;color:var(--muted-strong)"></div>
+      <div id="briefing-alerts" style="display:none;margin-bottom:16px"></div>
       <div style="display:flex;gap:24px;flex-wrap:wrap">
         <div style="flex:1;min-width:200px">
           <div style="font-size:13px;font-weight:600;color:var(--muted);margin-bottom:8px">关键趋势</div>
-          <ul id="briefing-trends" style="list-style:none;padding:0;font-size:13px;color:#4b5563"></ul>
+          <ul id="briefing-trends" style="list-style:none;padding:0;font-size:13px;color:var(--muted-strong)"></ul>
         </div>
         <div style="flex:1;min-width:200px">
           <div style="font-size:13px;font-weight:600;color:var(--muted);margin-bottom:8px">行动建议</div>
-          <ul id="briefing-actions" style="list-style:none;padding:0;font-size:13px;color:#4b5563"></ul>
+          <ul id="briefing-actions" style="list-style:none;padding:0;font-size:13px;color:var(--muted-strong)"></ul>
         </div>
       </div>
       <div id="briefing-meta" style="font-size:11px;color:var(--muted);margin-top:12px;text-align:right"></div>
     </div>
-    <div class="charts-row">
-      <div class="panel"><h3>&#x1F4C8; 信息时间线</h3><div id="timeline-chart" style="height:280px"></div></div>
-      <div class="panel"><h3>&#x1F3AF; 紧急度分布</h3><div id="urgency-chart" style="height:280px"></div></div>
+    <div class="panel" id="sec-timeline"><h3>信息时间线</h3><div id="timeline-chart" style="height:280px"></div></div>
+    <div class="items-section" id="items-section">
+      <div class="items-header">
+        <h3>最新信息</h3>
+        <div class="search-box">
+          <input type="text" id="search-input" placeholder="搜索信息（≥2 字）" onkeydown="if(event.key==='Enter')runSearch()">
+          <button class="fbtn" onclick="runSearch()">搜索</button>
+        </div>
+        <div class="filter-btns">
+          <button class="fbtn active" onclick="filterItems('all',this)">全部</button>
+          <button class="fbtn" onclick="filterItems('lowcred',this)" title="可信度低于 40% 的存疑信息">&#x26A0;&#xFE0F; 高危存疑</button>
+          <button class="fbtn" onclick="filterItems('high',this)" title="高紧急度">高</button>
+          <button class="fbtn" onclick="filterItems('medium',this)" title="中紧急度">中</button>
+          <button class="fbtn" onclick="filterItems('low',this)" title="低紧急度">低</button>
+        </div>
+      </div>
+      <div id="search-note" class="search-note" style="display:none"></div>
+      <div id="items-list"><div class="empty">暂无数据，等待首次抓取...</div></div>
     </div>
-    <div class="two-col">
-      <div class="panel"><h3>&#x1F525; 热门话题</h3><div id="topics-chart" style="height:320px"><div class="empty">暂无数据</div></div></div>
-      <div class="panel"><h3>&#x1F4CA; 来源分布</h3><div id="sources-chart" style="height:320px"><div class="empty">暂无数据</div></div></div>
-      <div class="panel"><h3>&#x1F50C; 数据源状态</h3><div id="source-health-list" class="source-health-list"><div class="empty">暂无数据源状态（等待首次抓取）</div></div></div>
+      </div>
+      <aside class="col-rail">
+    <div class="panel" id="sec-urgency"><h3>紧急度分布 <span class="info-dot" title="紧急度反映时效与影响面：高=建议尽快关注，中=适时关注，低=可稍后查看。点击图中扇区可筛选对应信息。">?</span></h3><div id="urgency-chart" style="height:230px"></div></div>
+    <div class="panel" id="sec-topics"><h3>热门话题</h3><div id="topics-chart" style="height:260px"><div class="empty">暂无数据</div></div></div>
+    <div class="panel" id="sec-sources"><h3>来源分布</h3><div id="sources-chart" style="height:260px"><div class="empty">暂无数据</div></div></div>
+    <div id="emerging-section" class="emerging-section" style="display:none">
+      <div class="panel"><h3>新兴话题</h3><div id="emerging-grid" class="emerging-grid"></div></div>
     </div>
-    <div id="heatmap-section" class="panel" style="margin-bottom:24px;display:none">
-      <h3>&#x1F5A7; 话题关联热力图</h3>
+      </aside>
+    </div>
+    <div class="bottom-grid">
+    <div id="heatmap-section" class="panel" style="display:none">
+      <h3>话题关联热力图</h3>
       <div id="heatmap-chart" style="height:360px"></div>
     </div>
-    <div id="profile-section" class="panel profile-panel" style="margin-bottom:24px;display:none">
+    <div class="panel" id="sec-srchealth"><h3>数据源状态</h3><div id="source-health-list" class="source-health-list"><div class="empty">暂无数据源状态（等待首次抓取）</div></div></div>
+    <div id="profile-section" class="panel profile-panel" style="display:none">
       <details>
         <summary class="profile-summary">
           <span>&#x2699;&#xFE0F; 兴趣权重设置</span>
@@ -271,26 +425,13 @@ details[open] .profile-summary::before{transform:rotate(90deg)}
         </div>
       </details>
     </div>
-    <div id="emerging-section" class="emerging-section" style="display:none">
-      <div class="panel"><h3>&#x1F680; 新兴话题</h3><div id="emerging-grid" class="emerging-grid"></div></div>
     </div>
-    <div class="items-section">
-      <div class="items-header">
-        <h3>&#x1F4CB; 最新信息</h3>
-        <div class="search-box">
-          <input type="text" id="search-input" placeholder="搜索信息（≥2 字）" onkeydown="if(event.key==='Enter')runSearch()">
-          <button class="fbtn" onclick="runSearch()">搜索</button>
-        </div>
-        <div class="filter-btns">
-          <button class="fbtn active" onclick="filterItems('all',this)">全部</button>
-          <button class="fbtn" onclick="filterItems('high',this)">高</button>
-          <button class="fbtn" onclick="filterItems('medium',this)">中</button>
-          <button class="fbtn" onclick="filterItems('low',this)">低</button>
-        </div>
-      </div>
-      <div id="search-note" class="search-note" style="display:none"></div>
-      <div id="items-list"><div class="empty">暂无数据，等待首次抓取...</div></div>
-    </div>
+  </div>
+</div>
+<div id="detail-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-title-text">
+  <div class="modal" id="detail-modal-card">
+    <button class="modal-close" id="modal-close-btn" title="关闭 (Esc)" aria-label="关闭">&times;</button>
+    <div id="modal-body"><div class="modal-loading"><div class="spinner"></div>加载详情中...</div></div>
   </div>
 </div>
 <script>
@@ -298,18 +439,42 @@ var lastRefresh=null,allItems=[],currentFilter='all',displayCount=30;
 var lastSchedulerData=null;
 var apiKey=sessionStorage.getItem('messageinfra_key')||'';
 
-/* ---- Color palette ---- */
+/* ---- Color palette (dark theme) ---- */
 var COLORS = {
-  accent: '#4f46e5',
-  accentLight: '#818cf8',
-  accentDark: '#3730a3',
-  red: '#ef4444',
-  amber: '#f59e0b',
-  green: '#22c55e',
-  muted: '#6b7280',
-  bg: '#f5f6fa',
-  palette: ['#4f46e5','#818cf8','#6366f1','#a78bfa','#c084fc','#8b5cf6','#7c3aed','#3b82f6','#06b6d4','#14b8a6','#22c55e','#f59e0b','#ef4444']
+  accent: '#0d9488',
+  accentLight: '#14b8a6',
+  accentDark: '#0f766e',
+  red: '#dc2626',
+  amber: '#d97706',
+  green: '#059669',
+  muted: '#6f7580',
+  mutedStrong: '#3f4450',
+  bg: '#f6f4ef',
+  axisLine: 'rgba(38,40,46,.10)',
+  splitLine: 'rgba(38,40,46,.06)',
+  borderDark: '#e6e1d6',
+  tooltipBg: 'rgba(255,255,255,.96)',
+  tooltipBorder: 'rgba(13,148,136,.35)',
+  palette: ['#0d9488','#0284c7','#059669','#d97706','#dc2626','#7c3aed','#db2777','#65a30d','#0891b2','#4f46e5','#ea580c','#475569']
 };
+/* Shared dark tooltip config for ECharts */
+var DARK_TOOLTIP = {
+  backgroundColor: COLORS.tooltipBg,
+  borderColor: COLORS.tooltipBorder,
+  borderWidth: 1,
+  textStyle: { color: '#26282e', fontSize: 12 },
+  extraCssText: 'backdrop-filter:blur(8px);box-shadow:0 8px 30px rgba(60,54,40,.18);border-radius:8px'
+};
+
+/* ---- Credibility helpers (shared) ---- */
+function credLevel(score){ // returns {key,label,cls,color}
+  if (score >= 0.7) return { key:'good', label:'可信', cls:'cred-good', color:COLORS.green };
+  if (score >= 0.4) return { key:'mid', label:'一般', cls:'cred-mid', color:COLORS.amber };
+  return { key:'bad', label:'存疑', cls:'cred-bad', color:COLORS.red };
+}
+function isLowCred(item){
+  return item && typeof item.credibility_score === 'number' && item.credibility_score < 0.4;
+}
 
 /* ---- Helpers ---- */
 function q(id){return document.getElementById(id)}
@@ -344,16 +509,22 @@ function updateHealth(d){var b=q('health-badge');if(d.status==='ok'){b.className
 function updateStats(dig,tr){
   var total=dig.total_items||0;
   q('s-total').textContent=total;
-  q('s-passed').textContent=total;
   var sb=(tr&&tr.source_breakdown)||{};
-  var entries=Object.keys(sb).map(function(k){return[k,sb[k]]}).sort(function(a,b){return b[1]-a[1]});
-  var top3=entries.slice(0,3).map(function(e){return e[0]+' '+e[1]});
-  q('s-passed-sub').textContent=top3.length?top3.join(', '):'有效信息';
+  // High-urgency count
   var uc=0;
   if(tr&&tr.high_urgency_count)uc=tr.high_urgency_count;
   else if(dig.trends&&dig.trends.high_urgency_count)uc=dig.trends.high_urgency_count;
   q('s-urgent').textContent=uc;
   q('s-sources').textContent=Object.keys(sb).length||0;
+  // Low-credibility (高危存疑) count: prefer trends.low_credibility_count, else compute client-side
+  var lowCred=null;
+  if(tr&&typeof tr.low_credibility_count==='number')lowCred=tr.low_credibility_count;
+  else if(dig.trends&&typeof dig.trends.low_credibility_count==='number')lowCred=dig.trends.low_credibility_count;
+  if(lowCred===null){
+    var items=(dig&&dig.items)||[];
+    lowCred=items.filter(isLowCred).length;
+  }
+  q('s-lowcred').textContent=lowCred;
 }
 
 /* ---- Topics: Horizontal Bar Chart ---- */
@@ -380,7 +551,7 @@ function renderTopics(trends) {
   });
 
   chart.setOption({
-    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
+    tooltip: Object.assign({ trigger: 'axis', axisPointer: { type: 'shadow', shadowStyle: { color: 'rgba(13,148,136,.08)' } } }, DARK_TOOLTIP),
     grid: { left: 10, right: 40, top: 10, bottom: 10, containLabel: true },
     xAxis: { type: 'value', show: false },
     yAxis: {
@@ -388,7 +559,7 @@ function renderTopics(trends) {
       data: names,
       axisLine: { show: false },
       axisTick: { show: false },
-      axisLabel: { color: '#374151', fontSize: 12, width: 80, overflow: 'truncate' }
+      axisLabel: { color: COLORS.mutedStrong, fontSize: 12, width: 80, overflow: 'truncate' }
     },
     series: [{
       type: 'bar',
@@ -399,7 +570,7 @@ function renderTopics(trends) {
       label: {
         show: true,
         position: 'right',
-        color: '#6b7280',
+        color: COLORS.muted,
         fontSize: 11,
         formatter: '{c}'
       }
@@ -407,6 +578,12 @@ function renderTopics(trends) {
     animation: true,
     animationDuration: 600,
     animationEasing: 'cubicOut'
+  });
+  // Clicking a topic bar runs a search for that topic
+  chart.off('click');
+  chart.on('click', function(params){
+    var name = (params && (params.name || (params.data && params.data.name))) || '';
+    if (name) searchTopic(name);
   });
 }
 
@@ -443,22 +620,22 @@ function renderSources(tr) {
   var values = top.map(function(e) { return e[1]; });
 
   chart.setOption({
-    tooltip: {
+    tooltip: Object.assign({
       trigger: 'axis',
-      axisPointer: { type: 'shadow' },
+      axisPointer: { type: 'shadow', shadowStyle: { color: 'rgba(13,148,136,.08)' } },
       formatter: function(params) {
         var p = params[0];
         var pct = total ? ((p.value / total) * 100).toFixed(1) : '0';
         return p.name + '<br/>' + p.value + ' 条 (' + pct + '%)';
       }
-    },
+    }, DARK_TOOLTIP),
     grid: { left: 8, right: 60, top: 8, bottom: 8, containLabel: true },
     xAxis: {
       type: 'value',
       axisLine: { show: false },
       axisTick: { show: false },
-      splitLine: { lineStyle: { color: '#f3f4f6' } },
-      axisLabel: { color: '#9ca3af', fontSize: 11 }
+      splitLine: { lineStyle: { color: COLORS.splitLine } },
+      axisLabel: { color: COLORS.muted, fontSize: 11 }
     },
     yAxis: {
       type: 'category',
@@ -466,7 +643,7 @@ function renderSources(tr) {
       axisLine: { show: false },
       axisTick: { show: false },
       axisLabel: {
-        color: '#374151',
+        color: COLORS.mutedStrong,
         fontSize: 12,
         width: 140,
         overflow: 'truncate'
@@ -476,13 +653,19 @@ function renderSources(tr) {
       type: 'bar',
       data: values,
       itemStyle: {
-        color: COLORS.accent,
+        color: {
+          type: 'linear', x: 0, y: 0, x2: 1, y2: 0,
+          colorStops: [
+            { offset: 0, color: '#0d9488' },
+            { offset: 1, color: '#0284c7' }
+          ]
+        },
         borderRadius: [0, 4, 4, 0]
       },
       label: {
         show: true,
         position: 'right',
-        color: '#6b7280',
+        color: COLORS.muted,
         fontSize: 11,
         formatter: function(p) {
           var pct = total ? ((p.value / total) * 100).toFixed(1) : '0';
@@ -494,6 +677,13 @@ function renderSources(tr) {
     animation: true,
     animationDuration: 500,
     animationEasing: 'cubicOut'
+  });
+  // Clicking a source bar filters the items list to that source
+  chart.off('click');
+  chart.on('click', function(params){
+    var name = (params && params.name) || '';
+    // strip the "其他 (n)" aggregate; only filter on real source names
+    if (name && name.indexOf('其他') !== 0) filterBySource(name);
   });
 }
 
@@ -533,19 +723,19 @@ function renderTimeline(items) {
   var values = bucketKeys.map(function(k) { return buckets[k]; });
 
   chart.setOption({
-    tooltip: {
+    tooltip: Object.assign({
       trigger: 'axis',
       formatter: function(params) {
         return params[0].name + '<br/>' + params[0].seriesName + ': ' + params[0].value + ' 条';
       }
-    },
+    }, DARK_TOOLTIP),
     grid: { left: 40, right: 16, top: 16, bottom: 30 },
     xAxis: {
       type: 'category',
       data: labels,
       boundaryGap: false,
-      axisLine: { lineStyle: { color: '#e5e7eb' } },
-      axisLabel: { color: '#6b7280', fontSize: 10, interval: 'auto', rotate: 0 },
+      axisLine: { lineStyle: { color: COLORS.axisLine } },
+      axisLabel: { color: COLORS.muted, fontSize: 10, interval: 'auto', rotate: 0 },
       axisTick: { show: false }
     },
     yAxis: {
@@ -553,8 +743,8 @@ function renderTimeline(items) {
       minInterval: 1,
       axisLine: { show: false },
       axisTick: { show: false },
-      axisLabel: { color: '#6b7280', fontSize: 11 },
-      splitLine: { lineStyle: { color: '#f3f4f6' } }
+      axisLabel: { color: COLORS.muted, fontSize: 11 },
+      splitLine: { lineStyle: { color: COLORS.splitLine } }
     },
     series: [{
       name: '信息数量',
@@ -564,14 +754,14 @@ function renderTimeline(items) {
       symbol: 'circle',
       symbolSize: 4,
       showSymbol: false,
-      lineStyle: { color: COLORS.accent, width: 2.5 },
+      lineStyle: { color: COLORS.accent, width: 2.5, shadowColor: 'rgba(13,148,136,.4)', shadowBlur: 10 },
       itemStyle: { color: COLORS.accent },
       areaStyle: {
         color: {
           type: 'linear', x: 0, y: 0, x2: 0, y2: 1,
           colorStops: [
-            { offset: 0, color: 'rgba(79,70,229,0.35)' },
-            { offset: 1, color: 'rgba(79,70,229,0.03)' }
+            { offset: 0, color: 'rgba(13,148,136,0.30)' },
+            { offset: 1, color: 'rgba(13,148,136,0.02)' }
           ]
         }
       },
@@ -609,15 +799,15 @@ function renderUrgency(items) {
   ].filter(function(d) { return d.value > 0; });
 
   chart.setOption({
-    tooltip: {
+    tooltip: Object.assign({
       trigger: 'item',
       formatter: '{b}紧急度: {c} 条 ({d}%)'
-    },
+    }, DARK_TOOLTIP),
     legend: {
       orient: 'horizontal',
       bottom: 0,
       left: 'center',
-      textStyle: { color: '#6b7280', fontSize: 12 },
+      textStyle: { color: COLORS.mutedStrong, fontSize: 12 },
       itemWidth: 10,
       itemHeight: 10
     },
@@ -630,7 +820,7 @@ function renderUrgency(items) {
         style: {
           text: String(total),
           textAlign: 'center',
-          fill: '#1a1a2e',
+          fill: '#26282e',
           fontSize: 28,
           fontWeight: 'bold',
           y: -10
@@ -640,7 +830,7 @@ function renderUrgency(items) {
         style: {
           text: '总计',
           textAlign: 'center',
-          fill: '#6b7280',
+          fill: COLORS.muted,
           fontSize: 12,
           y: 16
         }
@@ -651,22 +841,29 @@ function renderUrgency(items) {
       radius: ['50%', '72%'],
       center: ['50%', '45%'],
       avoidLabelOverlap: true,
-      itemStyle: { borderRadius: 4, borderColor: '#fff', borderWidth: 2 },
+      itemStyle: { borderRadius: 4, borderColor: COLORS.borderDark, borderWidth: 2 },
       label: {
         show: true,
         formatter: function(params) { return params.name + '\n' + params.value + ' 条'; },
         fontSize: 11,
-        color: '#374151'
+        color: COLORS.mutedStrong
       },
       emphasis: {
         label: { show: true, fontSize: 13, fontWeight: 'bold' },
-        itemStyle: { shadowBlur: 10, shadowOffsetX: 0, shadowColor: 'rgba(0,0,0,0.15)' }
+        itemStyle: { shadowBlur: 14, shadowOffsetX: 0, shadowColor: 'rgba(60,54,40,0.18)' }
       },
       data: data
     }],
     animation: true,
     animationDuration: 600,
     animationEasing: 'cubicOut'
+  });
+  // Clicking a segment filters the items list to that urgency
+  chart.off('click');
+  chart.on('click', function(params){
+    var map = { '高':'high', '中':'medium', '低':'low' };
+    var u = map[params && params.name];
+    if (u) filterByUrgency(u);
   });
 }
 
@@ -742,27 +939,27 @@ function renderHeatmap(items, trends) {
   }
 
   chart.setOption({
-    tooltip: {
+    tooltip: Object.assign({
       position: 'top',
       formatter: function(params) {
         return topicNames[params.value[0]] + ' & ' + topicNames[params.value[1]] + ': ' + params.value[2] + ' 次';
       }
-    },
+    }, DARK_TOOLTIP),
     grid: { left: 10, right: 30, top: 10, bottom: 40, containLabel: true },
     xAxis: {
       type: 'category',
       data: topicNames,
       axisLine: { show: false },
       axisTick: { show: false },
-      axisLabel: { color: '#374151', fontSize: 10, rotate: 30, interval: 0, overflow: 'truncate', width: 60 },
-      splitArea: { show: true, areaStyle: { color: ['rgba(250,250,250,0.3)', 'rgba(200,200,200,0.08)'] } }
+      axisLabel: { color: COLORS.mutedStrong, fontSize: 10, rotate: 30, interval: 0, overflow: 'truncate', width: 60 },
+      splitArea: { show: true, areaStyle: { color: ['rgba(38,40,46,0.02)', 'rgba(38,40,46,0.045)'] } }
     },
     yAxis: {
       type: 'category',
       data: topicNames,
       axisLine: { show: false },
       axisTick: { show: false },
-      axisLabel: { color: '#374151', fontSize: 10, overflow: 'truncate', width: 60 }
+      axisLabel: { color: COLORS.mutedStrong, fontSize: 10, overflow: 'truncate', width: 60 }
     },
     visualMap: {
       min: 0,
@@ -773,22 +970,22 @@ function renderHeatmap(items, trends) {
       top: 'center',
       itemHeight: 120,
       inRange: {
-        color: ['#eef2ff', '#c7d2fe', '#818cf8', '#4f46e5', '#3730a3']
+        color: ['rgba(13,148,136,0.12)', '#0f766e', '#0d9488', '#14b8a6', '#0284c7']
       },
-      textStyle: { color: '#6b7280', fontSize: 10 }
+      textStyle: { color: COLORS.muted, fontSize: 10 }
     },
     series: [{
       type: 'heatmap',
       data: heatData,
-      itemStyle: { borderColor: '#fff', borderWidth: 2, borderRadius: 2 },
+      itemStyle: { borderColor: COLORS.borderDark, borderWidth: 2, borderRadius: 2 },
       label: {
         show: true,
-        color: function(params) { return params.value[2] > maxVal * 0.6 ? '#fff' : '#374151'; },
+        color: function(params) { return params.value[2] > maxVal * 0.5 ? '#fff' : COLORS.mutedStrong; },
         fontSize: 11,
         formatter: function(params) { return params.value[2] || ''; }
       },
       emphasis: {
-        itemStyle: { shadowBlur: 6, shadowColor: 'rgba(0,0,0,0.15)' }
+        itemStyle: { shadowBlur: 8, shadowColor: 'rgba(60,54,40,0.15)' }
       }
     }],
     animation: true,
@@ -797,10 +994,16 @@ function renderHeatmap(items, trends) {
 }
 
 /* ---- Emerging topics ---- */
-function renderEmerging(tr){var sec=q('emerging-section'),grid=q('emerging-grid'),em=(tr&&tr.emerging)||[];if(!em.length){sec.style.display='none';return}sec.style.display='block';grid.innerHTML=em.slice(0,6).map(function(e){var g=e.growth_rate===Infinity?'新话题':'+'+e.growth_rate.toFixed(0)+'%';return'<div class="emerging-card"><div class="topic">'+esc(e.topic)+'</div><div class="growth">'+g+'</div><div class="meta">近期 '+e.current_count+' 条</div></div>'}).join('')}
+function renderEmerging(tr){var sec=q('emerging-section'),grid=q('emerging-grid'),em=(tr&&tr.emerging)||[];if(!em.length){sec.style.display='none';return}sec.style.display='block';grid.innerHTML=em.slice(0,6).map(function(e){var g=e.growth_rate===Infinity?'新话题':'+'+e.growth_rate.toFixed(0)+'%';return'<div class="emerging-card" data-topic="'+esc(e.topic)+'" title="点击搜索该话题"><div class="topic">'+esc(e.topic)+'</div><div class="growth">'+g+'</div><div class="meta">近期 '+e.current_count+' 条</div></div>'}).join('');
+  // Clicking an emerging-topic card searches that topic
+  var cards=grid.querySelectorAll('.emerging-card[data-topic]');
+  for(var i=0;i<cards.length;i++){
+    cards[i].addEventListener('click',function(){searchTopic(this.getAttribute('data-topic'))});
+  }
+}
 
 /* ---- Briefing ---- */
-function renderBriefing(data){var sec=q('briefing-section');if(!data||!data.available||!data.executive_summary){sec.style.display='none';return}sec.style.display='block';q('briefing-summary').textContent=data.executive_summary;var trends=data.key_trends||[];q('briefing-trends').innerHTML=trends.map(function(t){return'<li style="margin-bottom:4px">• '+esc(t)+'</li>'}).join('');var actions=data.action_items||[];q('briefing-actions').innerHTML=actions.map(function(a){return'<li style="margin-bottom:4px">• '+esc(a)+'</li>'}).join('');if(data.generated_at)q('briefing-meta').textContent='生成时间: '+timeAgo(data.generated_at)+' | 基于 '+(data.items_count||0)+' 条信息'}
+function renderBriefing(data){var sec=q('briefing-section');if(!data||!data.available||!data.executive_summary){sec.style.display='none';return}sec.style.display='block';q('briefing-summary').textContent=data.executive_summary;var alerts=data.security_alerts||[];var alertsBox=q('briefing-alerts');if(alerts.length){alertsBox.style.display='block';alertsBox.innerHTML='<div style="font-size:13px;font-weight:600;color:#dc2626;margin-bottom:8px">🚨 安全预警（高紧急但未经证实，请快速判断）</div>'+alerts.map(function(a){var flags=(a.red_flags||[]).map(function(f){return'<span style="display:inline-block;background:#fef2f2;color:#dc2626;border-radius:4px;padding:1px 6px;margin:2px 4px 2px 0;font-size:11px">'+esc(f)+'</span>'}).join('');var title=a.url?'<a href="'+esc(a.url)+'" target="_blank" rel="noopener" style="color:inherit">'+esc(a.title||a.url)+'</a>':esc(a.title||'');return'<div style="border-left:3px solid #dc2626;background:rgba(220,38,38,.05);border-radius:4px;padding:8px 10px;margin-bottom:8px;font-size:13px"><div style="font-weight:600">'+title+'</div><div style="color:var(--muted);font-size:12px;margin:2px 0">来源: '+esc(a.source||'?')+' | 可信度: <span style="color:#dc2626;font-weight:600">'+Math.round((a.credibility_score||0)*100)+'%</span> ('+esc(a.credibility_level||'unknown')+')</div>'+(a.summary?'<div style="color:var(--muted-strong)">'+esc(a.summary)+'</div>':'')+(flags?'<div>'+flags+'</div>':'')+'</div>'}).join('')}else{alertsBox.style.display='none';alertsBox.innerHTML=''}var trends=data.key_trends||[];q('briefing-trends').innerHTML=trends.map(function(t){return'<li style="margin-bottom:4px">• '+esc(t)+'</li>'}).join('');var actions=data.action_items||[];q('briefing-actions').innerHTML=actions.map(function(a){return'<li style="margin-bottom:4px">• '+esc(a)+'</li>'}).join('');if(data.generated_at)q('briefing-meta').textContent='生成时间: '+timeAgo(data.generated_at)+' | 基于 '+(data.items_count||0)+' 条信息'}
 
 /* ---- Scheduler bar ---- */
 function renderScheduler(d) {
@@ -808,13 +1011,13 @@ function renderScheduler(d) {
   lastSchedulerData = d;
   var isRunning = d.is_running;
   q('sched-dot').className = 'sched-dot' + (isRunning ? '' : ' stopped');
-  q('sched-status').textContent = isRunning ? '运行中' : '已停止';
+  q('sched-status').textContent = !isRunning ? '已停止' : (d.in_progress ? ('进行中·'+({fetch:'抓取源',process:'处理中',store:'入库'}[d.stage]||d.stage||'')) : (d.deferred_reason === 'deepseek_peak_pricing' ? '避峰等待' : '运行中'));
   q('sched-last').textContent = d.last_run_at ? timeAgo(d.last_run_at) : '从未运行';
   q('sched-runs').textContent = d.run_count || 0;
   q('sched-interval').textContent = (d.interval_minutes || 0) + ' 分钟';
   q('sched-topics').textContent = (d.topics || []).join(' · ');
-  if (d.last_run_at && d.interval_minutes) {
-    var next = new Date(d.last_run_at).getTime() + d.interval_minutes * 60000;
+  if (d.next_run_at || (d.last_run_at && d.interval_minutes)) {
+    var next = d.next_run_at ? new Date(d.next_run_at).getTime() : new Date(d.last_run_at).getTime() + d.interval_minutes * 60000;
     var diff = next - Date.now();
     if (diff > 0) {
       var h = Math.floor(diff / 3600000);
@@ -845,7 +1048,13 @@ function renderDailyDigest(d) {
   }).join('') || '<li style="color:var(--muted)">暂无</li>';
   var insights = d.topic_insights || [];
   q('daily-insights').innerHTML = insights.slice(0,4).map(function(t){
-    return '<li><strong>'+esc(t.topic||'')+'</strong>: '+esc(t.summary||'')+'</li>';
+    var rel = (t.related||[]).map(function(r){
+      var u = (r.url&&/^https?:\/\//i.test(r.url)&&!/[\s"'<>]/.test(r.url)) ? r.url : '';
+      var ttl = esc(r.title||r.source||'链接');
+      return u ? '<a href="'+esc(u)+'" target="_blank" rel="noopener noreferrer">'+ttl+'</a>' : '';
+    }).filter(Boolean).join('、');
+    var relHtml = rel ? '<div style="margin-top:4px;font-size:12px;color:var(--muted)">相关消息: '+rel+'</div>' : '';
+    return '<li><strong>'+esc(t.topic||'')+'</strong>: '+esc(t.summary||'')+relHtml+'</li>';
   }).join('') || '<li style="color:var(--muted)">暂无</li>';
   var trends = d.key_trends || [];
   q('daily-trends').innerHTML = trends.slice(0,5).map(function(t){return '<li>• '+esc(t)+'</li>'}).join('') || '<li style="color:var(--muted)">暂无</li>';
@@ -875,17 +1084,32 @@ function itemCardHTML(item){
   if(fs>=0.8){scoreTag='<span class="badge badge-pick">精选</span>'}
   else if(fs>=0.6){scoreTag='<span class="badge badge-relevant">相关</span>'}
   var scoreText=fs>0?'<span class="item-score">'+Math.round(fs*100)+'分</span>':'';
+  // Credibility badge (risk visible without opening the modal)
+  var credBadge='';
+  if(typeof item.credibility_score==='number'){
+    var cl=credLevel(item.credibility_score);
+    credBadge='<span class="cred-badge '+cl.cls+'" title="可信度评分">'+cl.label+' '+Math.round(item.credibility_score*100)+'%</span>';
+  }
   var feedback='';
+  var idAttr='';
   if(item.id){
     var id=esc(String(item.id));
+    idAttr=' data-item-id="'+id+'"';
     feedback='<div class="item-feedback"><button class="fbtn" data-id="'+id+'" data-useful="true">&#x1F44D; 有用</button><button class="fbtn" data-id="'+id+'" data-useful="false">&#x1F44E; 无用</button></div>';
   }
-  return'<div class="item-card"><div class="item-top"><div class="item-title">'+th+'</div><div class="item-badges"><span class="badge badge-src">'+esc(item.source||'')+'</span><span class="badge '+uc+'">'+ul+'</span>'+scoreTag+'</div></div>'+(item.summary?'<div class="item-summary">'+esc(item.summary)+'</div>':'')+'<div class="item-footer"><div class="item-tags">'+topics.map(function(tg){return'<span class="tag">'+esc(tg)+'</span>'}).join('')+scoreText+'</div><div style="display:flex;align-items:center;gap:8px"><span class="item-time">'+timeAgo(item.processed_at)+'</span>'+feedback+'</div></div></div>';
+  return'<div class="item-card"'+idAttr+'><div class="item-top"><div class="item-title">'+th+'</div><div class="item-badges"><span class="badge badge-src">'+esc(item.source||'')+'</span>'+credBadge+'<span class="badge '+uc+'">'+ul+'</span>'+scoreTag+'</div></div>'+(item.summary?'<div class="item-summary">'+esc(item.summary)+'</div>':'')+'<div class="item-footer"><div class="item-tags">'+topics.map(function(tg){return'<span class="tag">'+esc(tg)+'</span>'}).join('')+scoreText+'</div><div style="display:flex;align-items:center;gap:8px"><span class="item-detail-hint">查看详情 &rarr;</span><span class="item-time">'+timeAgo(item.processed_at)+'</span>'+feedback+'</div></div></div>';
+}
+function filterPredicate(i){
+  if(currentFilter==='all')return true;
+  if(currentFilter==='lowcred')return isLowCred(i);
+  return i.urgency===currentFilter;
 }
 function applyFilter(){
   var el=q('items-list');
-  var f=currentFilter==='all'?allItems:allItems.filter(function(i){return i.urgency===currentFilter});
-  if(!f.length){el.innerHTML='<div class="empty">暂无数据，等待首次抓取...</div>';return}
+  var f=allItems.filter(filterPredicate);
+  if(!f.length){
+    var emptyMsg=currentFilter==='lowcred'?'当前没有存疑（可信度&lt;40%）的信息':'暂无数据，等待首次抓取...';
+    el.innerHTML='<div class="empty">'+emptyMsg+'</div>';return}
   var visible=f.slice(0,displayCount);
   el.innerHTML=visible.map(itemCardHTML).join('');
   if(f.length>displayCount){
@@ -893,26 +1117,52 @@ function applyFilter(){
   }
 }
 function showMore(){displayCount+=30;applyFilter()}
-function filterItems(f,btn){clearSearch();currentFilter=f;displayCount=30;var btns=document.querySelectorAll('.filter-btns .fbtn');for(var i=0;i<btns.length;i++)btns[i].classList.remove('active');btn.classList.add('active');applyFilter()}
+// Sync the active state of the filter buttons to currentFilter (by matching onclick arg)
+function syncFilterButtons(){
+  var btns=document.querySelectorAll('.filter-btns .fbtn');
+  for(var i=0;i<btns.length;i++){
+    var oc=btns[i].getAttribute('onclick')||'';
+    var on=oc.indexOf("filterItems('"+currentFilter+"'")>=0;
+    if(on)btns[i].classList.add('active');else btns[i].classList.remove('active');
+  }
+}
+function filterItems(f,btn){clearSearch();currentFilter=f;displayCount=30;if(btn){var btns=document.querySelectorAll('.filter-btns .fbtn');for(var i=0;i<btns.length;i++)btns[i].classList.remove('active');btn.classList.add('active');}else{syncFilterButtons();}applyFilter()}
 
-/* ---- Feedback (delegated, attached once) ---- */
+/* ---- Feedback POST (shared by card + modal) ---- */
+function sendFeedback(id,useful,btn,group){
+  group.querySelectorAll('.fbtn').forEach(function(b){b.disabled=true});
+  btn.classList.add('active');
+  return postJSON('/api/v1/feedback',{item_id:id,useful:useful}).catch(function(){
+    btn.classList.remove('active');
+    group.querySelectorAll('.fbtn').forEach(function(b){b.disabled=false});
+  });
+}
+
+/* ---- Feedback + card click (delegated, attached once) ---- */
 function attachFeedbackListener(){
   var list=q('items-list');
   if(!list||list.dataset.fbBound)return;
   list.dataset.fbBound='1';
   list.addEventListener('click',function(e){
+    // 1) Feedback buttons take precedence (stop the card click)
     var btn=e.target.closest('.item-feedback .fbtn');
-    if(!btn||btn.disabled)return;
-    var id=btn.dataset.id;
-    if(!id)return;
-    var useful=btn.dataset.useful==='true';
-    var group=btn.parentElement;
-    group.querySelectorAll('.fbtn').forEach(function(b){b.disabled=true});
-    btn.classList.add('active');
-    postJSON('/api/v1/feedback',{item_id:id,useful:useful}).catch(function(){
-      btn.classList.remove('active');
-      group.querySelectorAll('.fbtn').forEach(function(b){b.disabled=false});
-    });
+    if(btn){
+      e.stopPropagation();
+      if(btn.disabled)return;
+      var id=btn.dataset.id;
+      if(!id)return;
+      var useful=btn.dataset.useful==='true';
+      sendFeedback(id,useful,btn,btn.parentElement);
+      return;
+    }
+    // 2) Title link opens source in new tab — let the anchor work, don't open modal
+    if(e.target.closest('.item-title a'))return;
+    // 3) Anywhere else on the card opens the detail modal
+    var card=e.target.closest('.item-card[data-item-id]');
+    if(card){
+      var itemId=card.getAttribute('data-item-id');
+      if(itemId)openDetail(itemId);
+    }
   });
 }
 
@@ -937,24 +1187,52 @@ function runSearch(){
   });
 }
 
-/* ---- Trigger fetch ---- */
+/* ---- Trigger fetch (async submit + poll) ---- */
+var FETCH_STAGE_TEXT={fetch:'抓取信息源…',process:'流水线处理中…',store:'入库…',idle:'收尾…'};
 function triggerFetch(btn){
+  if(lastSchedulerData&&(lastSchedulerData.deepseek_peak_pricing_active||lastSchedulerData.deepseek_protected_window_active)){
+    if(!window.confirm('当前处于 DeepSeek 高峰计价或保护窗口，手动抓取可能按 2 倍价格计费。仍要继续吗？'))return;
+  }
   var note=q('fetch-note');
   btn.disabled=true;
   var orig=btn.innerHTML;
   btn.innerHTML='抓取中…';
   note.className='fetch-note';
-  note.textContent='';
-  postJSON('/api/v1/fetch',{}).then(function(d){
-    note.className='fetch-note success';
-    note.textContent='抓取 '+(d.total||0)+' 条，通过 '+(d.filtered_in||0)+' 条';
-    loadData();
+  note.textContent='提交任务…';
+  postJSON('/api/v1/fetch/async',{}).then(function(d){
+    pollFetchTask(d.task_id,note,btn,orig,!!d.pricing_warning);
   }).catch(function(e){
     note.className='fetch-note error';
-    note.textContent=(''+e.message).indexOf('503')>=0?'调度器未运行':'抓取失败';
-  }).then(function(){
+    var msg=''+e.message;
+    note.textContent=msg.indexOf('503')>=0?'调度器未运行':(msg.indexOf('409')>=0?'已有抓取任务进行中':'抓取任务提交失败');
     btn.disabled=false;
     btn.innerHTML=orig;
+  });
+}
+function pollFetchTask(taskId,note,btn,orig,pricingWarn){
+  fetchJSON('/api/v1/fetch/status/'+taskId).then(function(d){
+    if(d.status==='running'){
+      note.className='fetch-note';
+      note.textContent=FETCH_STAGE_TEXT[d.stage]||'进行中…';
+      setTimeout(function(){pollFetchTask(taskId,note,btn,orig,pricingWarn)},3000);
+      return;
+    }
+    btn.disabled=false;
+    btn.innerHTML=orig;
+    if(d.status==='completed'){
+      var s=d.stats||{};
+      note.className='fetch-note success';
+      note.textContent='抓取 '+(s.total||0)+' 条，通过 '+(s.filtered_in||0)+' 条'+(pricingWarn?'（DeepSeek 高峰计价风险）':'');
+      loadData();
+    }else{
+      note.className='fetch-note error';
+      note.textContent='抓取失败: '+(d.error||'未知错误');
+    }
+  }).catch(function(){
+    btn.disabled=false;
+    btn.innerHTML=orig;
+    note.className='fetch-note error';
+    note.textContent='状态查询失败（任务可能仍在服务端运行）';
   });
 }
 
@@ -970,10 +1248,18 @@ function renderSourceHealth(d){
     var badgeText=ok?'正常':'失败';
     var errHtml=(!ok&&s.error)?'<span class="src-error" title="'+esc(s.error)+'">'+esc(s.error)+'</span>':'';
     var timeHtml=s.fetched_at?'<span class="src-time">'+timeAgo(s.fetched_at)+'</span>':'';
-    return '<div class="source-row"><div class="src-meta"><span class="src-name">'+esc(s.source||'')+'</span>'+
+    return '<div class="source-row" data-source="'+esc(s.source||'')+'" title="点击只看该来源的信息"><div class="src-meta"><span class="src-name">'+esc(s.source||'')+'</span>'+
       '<span class="status-badge '+badgeCls+'"><span class="dot"></span>'+badgeText+'</span>'+errHtml+'</div>'+
       '<div class="src-meta"><span class="cnt">'+(s.count||0)+'</span>'+timeHtml+'</div></div>';
   }).join('');
+  // Clicking a source-health row filters the items list to that source
+  var rows=el.querySelectorAll('.source-row[data-source]');
+  for(var i=0;i<rows.length;i++){
+    rows[i].addEventListener('click',function(){
+      var src=this.getAttribute('data-source');
+      if(src)filterBySource(src);
+    });
+  }
 }
 
 /* ---- Profile / interests editor (multi-dimensional) ---- */
@@ -1164,6 +1450,262 @@ function saveInterests() {
     status.className = 'profile-status error';
   });
 }
+
+/* ---- Scroll helpers ---- */
+function scrollToEl(id){var el=q(id);if(el)el.scrollIntoView({behavior:'smooth',block:'start'});}
+function scrollToItems(){scrollToEl('items-section');}
+
+/* ---- Filter-mode setters (used by charts/stats; keep buttons in sync) ---- */
+function filterByUrgency(u){clearSearch();currentFilter=u;displayCount=30;syncFilterButtons();applyFilter();scrollToItems();}
+function filterByLowCred(){clearSearch();currentFilter='lowcred';displayCount=30;syncFilterButtons();applyFilter();scrollToItems();}
+
+/* ---- Source filtering (client-side over allItems) ---- */
+var sourceFilter=null;
+function filterBySource(src){
+  clearSearch();
+  var note=q('search-note');
+  var matches=allItems.filter(function(i){return (i.source||'')===src;});
+  note.style.display='block';
+  note.innerHTML='来源 “'+esc(src)+'”：'+matches.length+' 条 <a onclick="exitSearch()">清除</a>';
+  var el=q('items-list');
+  if(!matches.length){el.innerHTML='<div class="empty">该来源暂无信息</div>';scrollToItems();return;}
+  el.innerHTML=matches.slice(0,200).map(itemCardHTML).join('');
+  scrollToItems();
+}
+
+/* ---- Topic search (used by topic bar + emerging cards) ---- */
+function searchTopic(topic){
+  if(!topic)return;
+  var inp=q('search-input');
+  if(inp)inp.value=topic;
+  runSearch();
+  scrollToItems();
+}
+
+/* ---- Stat card actions ---- */
+function statShowAll(){clearSearch();filterItems('all',null);scrollToItems();}
+function statShowLowCred(){filterByLowCred();}
+function statShowHighUrgency(){filterByUrgency('high');}
+function statShowSources(){scrollToEl('sources-chart');}
+
+/* ============ Detail modal ============ */
+var URGENCY_DESC={
+  high:'时效性强或影响面大，建议尽快关注。',
+  medium:'有一定时效或影响，建议适时关注。',
+  low:'时效与影响较低，可稍后查看。'
+};
+var SENTIMENT_LABELS={positive:'正面',negative:'负面',neutral:'中性',mixed:'复杂'};
+function urgencyLabel(u){return u==='high'?'高':u==='medium'?'中':u==='low'?'低':(u||'未知');}
+
+function openModal(){var m=q('detail-modal');m.classList.add('open');document.body.style.overflow='hidden';}
+function closeModal(){var m=q('detail-modal');m.classList.remove('open');document.body.style.overflow='';}
+
+function openDetail(itemId){
+  if(!itemId)return;
+  q('modal-body').innerHTML='<div class="modal-loading"><div class="spinner"></div>加载详情中...</div>';
+  openModal();
+  fetchJSON('/api/v1/item/'+encodeURIComponent(itemId)).then(function(d){
+    renderDetail(d);
+  }).catch(function(e){
+    q('modal-body').innerHTML='<div class="modal-loading">加载失败'+((''+e.message).indexOf('404')>=0?'：未找到该信息':'')+'</div>';
+  });
+}
+
+function kvRow(label,value){
+  if(value===undefined||value===null||value==='')return '';
+  return '<div class="modal-kv"><div class="k">'+esc(label)+'</div><div class="v">'+esc(String(value))+'</div></div>';
+}
+
+function renderDetail(d){
+  d=d||{};
+  var parts=[];
+  // Title (linked if safe)
+  var t=esc(d.title||'无标题');
+  var safeUrl=(d.url&&/^https?:\/\//i.test(d.url)&&!/[\s"'<>]/.test(d.url))?d.url:'';
+  var titleHtml=safeUrl?'<a href="'+esc(safeUrl)+'" target="_blank" rel="noopener noreferrer">'+t+' &nearr;</a>':t;
+  parts.push('<div class="modal-title" id="modal-title-text">'+titleHtml+'</div>');
+  // Sub: source + time
+  var sub='<div class="modal-sub">';
+  if(d.source)sub+='<span class="badge badge-src">'+esc(d.source)+'</span>';
+  if(d.processed_at)sub+='<span>'+timeAgo(d.processed_at)+'</span>';
+  if(typeof d.filter_score==='number')sub+='<span>相关度 '+Math.round(d.filter_score*100)+'分</span>';
+  sub+='</div>';
+  parts.push(sub);
+
+  // Credibility row (prominent + plain-language)
+  if(typeof d.credibility_score==='number'){
+    var cl=credLevel(d.credibility_score);
+    var pct=Math.round(d.credibility_score*100);
+    var icon=cl.key==='good'?'✅':cl.key==='mid'?'⚠️':'⛔';
+    var desc;
+    if(cl.key==='good')desc='经可信度分析，该信息来源/内容可信度较高，可较为放心地采信。';
+    else if(cl.key==='mid')desc='经可信度分析，该信息可信度中等，建议结合其他来源参考。';
+    else desc='经可信度分析，该信息来源/内容可信度较低，建议交叉验证后再采信。';
+    var labelExtra=cl.key==='bad'?'存疑(高危)':cl.label;
+    parts.push(
+      '<div class="risk-row risk-cred-'+cl.key+'">'+
+        '<div class="risk-icon">'+icon+'</div>'+
+        '<div class="risk-body">'+
+          '<div class="risk-head"><span>可信度 '+pct+'%</span><span class="cred-badge '+cl.cls+'">'+esc(labelExtra)+'</span></div>'+
+          '<div class="risk-desc">'+esc(desc)+'</div>'+
+          '<div class="risk-meter"><span style="width:'+pct+'%;background:'+cl.color+'"></span></div>'+
+        '</div>'+
+      '</div>'
+    );
+  }
+  // Urgency row
+  if(d.urgency){
+    var uk=d.urgency;
+    var ucls=uk==='high'?'risk-urg-high':uk==='medium'?'risk-urg-medium':'';
+    var uicon=uk==='high'?'🔥':uk==='medium'?'⏱️':'🕒';
+    parts.push(
+      '<div class="risk-row '+ucls+'">'+
+        '<div class="risk-icon">'+uicon+'</div>'+
+        '<div class="risk-body">'+
+          '<div class="risk-head"><span>紧急度 '+esc(urgencyLabel(uk))+'</span></div>'+
+          '<div class="risk-desc">'+esc(URGENCY_DESC[uk]||'')+'</div>'+
+        '</div>'+
+      '</div>'
+    );
+  }
+  // Summary
+  if(d.summary)parts.push('<div class="modal-section"><div class="modal-section-label">摘要</div><div class="modal-summary">'+esc(d.summary)+'</div></div>');
+  // Topics chips
+  var topics=Array.isArray(d.topics)?d.topics:[];
+  if(topics.length){
+    parts.push('<div class="modal-section"><div class="modal-section-label">话题</div><div class="modal-chips">'+
+      topics.map(function(tg){return '<span class="modal-chip" data-topic="'+esc(tg)+'" style="cursor:pointer" title="搜索该话题">'+esc(tg)+'</span>';}).join('')+'</div></div>');
+  }
+  // Entities chips
+  var entities=Array.isArray(d.entities)?d.entities:[];
+  if(entities.length){
+    parts.push('<div class="modal-section"><div class="modal-section-label">实体</div><div class="modal-chips">'+
+      entities.map(function(en){return '<span class="modal-chip entity">'+esc(String(en))+'</span>';}).join('')+'</div></div>');
+  }
+  // Labeled small rows
+  var rows='';
+  if(d.sentiment)rows+=kvRow('情感',SENTIMENT_LABELS[d.sentiment]||d.sentiment);
+  if(d.info_type)rows+=kvRow('类型',d.info_type);
+  if(d.action)rows+=kvRow('建议动作',d.action);
+  if(d.priority!==undefined&&d.priority!==null&&d.priority!=='')rows+=kvRow('优先级',d.priority);
+  if(rows)parts.push('<div class="modal-section"><div class="modal-rows">'+rows+'</div></div>');
+  // Opinion / connection paragraphs
+  if(d.opinion)parts.push('<div class="modal-section"><div class="modal-section-label">观点</div><div class="modal-para">'+esc(d.opinion)+'</div></div>');
+  if(d.connection)parts.push('<div class="modal-section"><div class="modal-section-label">关联</div><div class="modal-para">'+esc(d.connection)+'</div></div>');
+  // Recommendation (backend exposes as `reason`; also accept `recommendation`)
+  var reco=d.recommendation||d.reason;
+  if(reco)parts.push('<div class="modal-section"><div class="modal-section-label">推荐理由</div><div class="modal-para">'+esc(reco)+'</div></div>');
+  // Intent
+  if(d.intent)parts.push('<div class="modal-section"><div class="modal-section-label">意图</div><div class="modal-para">'+esc(String(d.intent))+'</div></div>');
+  // Related (cluster siblings)
+  if(Array.isArray(d.related)&&d.related.length){
+    parts.push('<div class="modal-section"><div class="modal-section-label">关联信息</div><div class="modal-related">'+
+      d.related.slice(0,5).map(function(r){
+        var rid=r&&r.id?esc(String(r.id)):'';
+        return '<div class="modal-related-item" data-rel-id="'+rid+'">'+esc((r&&r.title)||'(无标题)')+'</div>';
+      }).join('')+'</div></div>');
+  }
+  // Deep analysis (on-demand, cached server-side)
+  if(d.id){
+    parts.push(
+      '<div class="modal-section"><div class="modal-section-label">深度分析</div>'+
+      '<div id="deep-analysis-area"><button class="fbtn" id="deep-analysis-btn" data-id="'+esc(String(d.id))+'">🔍 生成深度分析（首次约 1 分钟）</button></div></div>'
+    );
+  }
+  // Feedback (reuse the same POST logic)
+  if(d.id){
+    var fid=esc(String(d.id));
+    parts.push(
+      '<div class="modal-feedback"><span class="fb-label">这条对你有用吗？</span>'+
+      '<div class="item-feedback" id="modal-fb-group">'+
+        '<button class="fbtn" data-id="'+fid+'" data-useful="true">👍 有用</button>'+
+        '<button class="fbtn" data-id="'+fid+'" data-useful="false">👎 无用</button>'+
+      '</div></div>'
+    );
+  }
+  q('modal-body').innerHTML=parts.join('');
+
+  // Wire modal interactions
+  var body=q('modal-body');
+  // topic chip -> search (also closes modal)
+  body.querySelectorAll('.modal-chip[data-topic]').forEach(function(el){
+    el.addEventListener('click',function(){closeModal();searchTopic(el.getAttribute('data-topic'));});
+  });
+  // related item -> open its detail
+  body.querySelectorAll('.modal-related-item[data-rel-id]').forEach(function(el){
+    el.addEventListener('click',function(){var rid=el.getAttribute('data-rel-id');if(rid)openDetail(rid);});
+  });
+  // feedback inside modal
+  var fbGroup=q('modal-fb-group');
+  if(fbGroup){
+    fbGroup.querySelectorAll('.fbtn').forEach(function(btn){
+      btn.addEventListener('click',function(){
+        if(btn.disabled)return;
+        sendFeedback(btn.dataset.id,btn.dataset.useful==='true',btn,fbGroup);
+      });
+    });
+  }
+  // deep analysis button
+  var daBtn=q('deep-analysis-btn');
+  if(daBtn)daBtn.addEventListener('click',function(){requestDeepAnalysis(daBtn.getAttribute('data-id'));});
+}
+
+/* ---- Deep analysis (on-demand LLM) ---- */
+function renderMdLite(text){
+  var html=esc(text||'');
+  html=html.replace(/^---$/gm,'<div style="border-top:1px solid var(--border);margin:10px 0"></div>');
+  html=html.replace(/^# (.*)$/gm,'<div style="font-weight:700;font-size:16px;margin:16px 0 8px;color:var(--text)">$1</div>');
+  html=html.replace(/^#### (.*)$/gm,'<div style="font-weight:700;font-size:13px;margin:12px 0 4px;color:var(--text)">$1</div>');
+  html=html.replace(/^### (.*)$/gm,'<div style="font-weight:700;font-size:14px;margin:14px 0 4px;color:var(--text)">$1</div>');
+  html=html.replace(/^## (.*)$/gm,'<div style="font-weight:700;font-size:15px;margin:16px 0 6px;color:var(--text)">$1</div>');
+  html=html.replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>');
+  html=html.replace(/^- (.*)$/gm,'<div style="padding-left:14px">• $1</div>');
+  html=html.replace(/\n{2,}/g,'<div style="height:8px"></div>');
+  html=html.replace(/\n/g,'<br>');
+  return html;
+}
+function renderDeepAnalysisResult(d,itemId){
+  var area=q('deep-analysis-area');
+  if(!area)return;
+  area.innerHTML='<div class="modal-para md-lite">'+renderMdLite(d.analysis||'')+'</div>'+
+    '<div style="font-size:11px;color:var(--muted);margin-top:8px">'+(d.cached?'缓存结果 · ':'')+'生成于 '+timeAgo(d.generated_at)+
+    ' · <a onclick="requestDeepAnalysisFresh(\''+esc(itemId)+'\')" style="cursor:pointer;color:var(--accent)">重新分析</a></div>';
+}
+function requestDeepAnalysis(itemId){
+  var area=q('deep-analysis-area');
+  if(!area)return;
+  area.innerHTML='<div class="modal-loading"><div class="spinner"></div>深度分析中（首次约 1 分钟）...</div>';
+  postJSON('/api/v1/item/'+encodeURIComponent(itemId)+'/analyze',{}).then(function(d){
+    renderDeepAnalysisResult(d,itemId);
+  }).catch(function(e){
+    var msg=''+e.message;
+    area.innerHTML='<div class="modal-para" style="color:var(--red)">分析失败'+(msg.indexOf('504')>=0?'（超时）':'')+
+      ' · <a onclick="requestDeepAnalysis(\''+esc(itemId)+'\')" style="cursor:pointer;color:var(--accent)">重试</a></div>';
+  });
+}
+function requestDeepAnalysisFresh(itemId){
+  var area=q('deep-analysis-area');
+  if(!area)return;
+  area.innerHTML='<div class="modal-loading"><div class="spinner"></div>重新分析中...</div>';
+  postJSON('/api/v1/item/'+encodeURIComponent(itemId)+'/analyze?fresh=true',{}).then(function(d){
+    renderDeepAnalysisResult(d,itemId);
+  }).catch(function(){
+    area.innerHTML='<div class="modal-para" style="color:var(--red)">分析失败</div>';
+  });
+}
+
+/* Modal close wiring (backdrop click, close button, Esc) */
+(function(){
+  var modal=q('detail-modal');
+  if(modal){
+    modal.addEventListener('click',function(e){if(e.target===modal)closeModal();});
+  }
+  var closeBtn=q('modal-close-btn');
+  if(closeBtn)closeBtn.addEventListener('click',closeModal);
+  document.addEventListener('keydown',function(e){
+    if(e.key==='Escape'&&modal&&modal.classList.contains('open'))closeModal();
+  });
+})();
 
 /* ---- Refresh time ---- */
 function updateRefreshTime(){var el=q('refresh-time');if(!lastRefresh){el.textContent='加载中...';}else{var s=Math.floor((Date.now()-lastRefresh)/1000);el.textContent=s<60?'上次刷新: 刚刚':'上次刷新: '+Math.floor(s/60)+' 分钟前'}if(lastSchedulerData)renderScheduler(lastSchedulerData)}

@@ -8,13 +8,17 @@ services:
       - messageinfra-data:/data
       - ./profile.yaml:/app/profile.yaml:ro
       - ./dashboard/index.html:/app/src/messageinfra/static/index.html:ro
+      - ./dashboard/web3.html:/app/src/messageinfra/static/web3.html:ro
     env_file:
       - .env
     environment:
       - MESSAGEINFRA_DB=/data/messageinfra.db
-      - MESSAGEINFRA_TOPICS=ai,tech,agent_safety
+      - MESSAGEINFRA_TOPICS=ai,tech,agent_safety,web3,world_model
       - MESSAGEINFRA_INTERVAL_MINUTES=720
+      - MESSAGEINFRA_DEEPSEEK_OFFPEAK_ONLY=${MESSAGEINFRA_DEEPSEEK_OFFPEAK_ONLY:-true}
       - MESSAGEINFRA_PROFILE=/app/profile.yaml
+      - MESSAGEINFRA_ARCHIVE_RETENTION_DAYS=7
+      - MESSAGEINFRA_ARCHIVE_DIR=/data/archives
     restart: unless-stopped
     logging:
       driver: json-file

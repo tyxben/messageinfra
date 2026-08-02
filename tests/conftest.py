@@ -31,10 +31,18 @@ class _FakeToolClass:
         self.__dict__.update(kwargs)
 
 
+class _FakeRuntimeConfig:
+    """Minimal stand-in for arcana.RuntimeConfig."""
+
+    def __init__(self, **kwargs):
+        self.__dict__.update(kwargs)
+
+
 _arcana_stub.tool = _tool_decorator
 _arcana_stub.Tool = _FakeToolClass
 _arcana_stub.Runtime = MagicMock  # will be overridden per-test when needed
 _arcana_stub.Budget = MagicMock
+_arcana_stub.RuntimeConfig = _FakeRuntimeConfig
 
 # Only inject the stub if arcana is not already importable
 if "arcana" not in sys.modules:

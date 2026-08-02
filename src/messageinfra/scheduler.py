@@ -21,12 +21,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
-from datetime import datetime, timezone
+import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .config import Config
 from .models import InfoItem, ProcessRequest, ProcessResponse, ProcessStats
 from .pipeline import Pipeline
+from .prefilter import prefilter_items
 from .sources.registry import SourceRegistry
 from .storage import Storage
 from .trend import TrendAnalyzer
@@ -34,6 +36,45 @@ from .trend import TrendAnalyzer
 logger = logging.getLogger(__name__)
 
 PROCESS_REQUEST_ITEM_LIMIT = 200
+BEIJING_TIMEZONE = timezone(timedelta(hours=8), name="Asia/Shanghai")
+
+
+def _parse_clock_minutes(value: str) -> int:
+    """Parse an HH:MM clock value into minutes after midnight."""
+    parts = value.strip().split(":")
+    if len(parts) != 2:
+        raise ValueError(f"Invalid clock value {value!r}; expected HH:MM")
+    try:
+        hour, minute = (int(part) for part in parts)
+    except ValueError as exc:
+        raise ValueError(f"Invalid clock value {value!r}; expected HH:MM") from exc
+    if not 0 <= hour <= 23 or not 0 <= minute <= 59:
+        raise ValueError(f"Invalid clock value {value!r}; expected HH:MM")
+    return hour * 60 + minute
+
+
+def _parse_peak_windows(value: str) -> tuple[tuple[int, int], ...]:
+    """Parse comma-separated same-day peak windows such as 09:00-12:00."""
+    windows: list[tuple[int, int]] = []
+    for raw_window in value.split(","):
+        raw_window = raw_window.strip()
+        if not raw_window:
+            continue
+        if raw_window.count("-") != 1:
+            raise ValueError(
+                f"Invalid peak window {raw_window!r}; expected HH:MM-HH:MM"
+            )
+        start_raw, end_raw = raw_window.split("-", 1)
+        start = _parse_clock_minutes(start_raw)
+        end = _parse_clock_minutes(end_raw)
+        if start >= end:
+            raise ValueError(
+                f"Invalid peak window {raw_window!r}; end must be after start"
+            )
+        windows.append((start, end))
+    if not windows:
+        raise ValueError("At least one DeepSeek peak window is required")
+    return tuple(sorted(windows))
 
 
 class Scheduler:
@@ -48,9 +89,18 @@ class Scheduler:
         profile=None,
     ) -> None:
         self._config = config or Config.from_env()
-        self._topics = topics or ["tech", "ai"]
+        self._topics = topics or ["ai", "tech", "agent_safety", "china", "web3", "world_model"]
         self._interval_minutes = interval_minutes
         self._storage_path = storage_path
+
+        # DeepSeek pricing is defined in Beijing time.  Use a fixed UTC+8
+        # offset so this invariant cannot drift with host/container timezone
+        # settings and does not depend on an external IANA timezone database.
+        self._scheduler_tz = BEIJING_TIMEZONE
+        self._deepseek_pricing_tz = BEIJING_TIMEZONE
+        self._deepseek_peak_windows = _parse_peak_windows(
+            self._config.deepseek_peak_windows
+        )
 
         self._registry = SourceRegistry(
             source_keys=self._config.source_keys,
@@ -64,9 +114,16 @@ class Scheduler:
         self._running = False
         self._run_count = 0
         self._last_run_at: datetime | None = None
+        self._next_run_at: datetime | None = None
+        self._deferred_until: datetime | None = None
+        self._deferred_reason: str | None = None
         # Serialize run_once so a manual /fetch and the background loop can't
         # interleave on the shared aiosqlite connection.
         self._run_lock = asyncio.Lock()
+        # Stage tracking for progress reporting ("idle" when no run active).
+        self._stage = "idle"
+        # Async manual-fetch task registry: task_id -> status record.
+        self._manual_tasks: dict[str, dict[str, Any]] = {}
 
     def set_storage(self, storage: Storage) -> None:
         """Rebind the scheduler AND its trend analyzer to a shared storage.
@@ -88,6 +145,73 @@ class Scheduler:
         return self._running
 
     @property
+    def in_progress(self) -> bool:
+        """Whether a fetch+process cycle (manual or scheduled) is running now."""
+        return self._run_lock.locked()
+
+    @property
+    def current_stage(self) -> str:
+        """Current pipeline stage: fetch / process / store / idle."""
+        return self._stage
+
+    # ------------------------------------------------------------------
+    # Async manual fetch tasks
+    # ------------------------------------------------------------------
+
+    def trigger_manual(self) -> str | None:
+        """Submit an async manual fetch+process cycle.
+
+        Returns the new task_id, or None when a cycle (or a not-yet-finished
+        manual task) is already in progress — callers should map that to a
+        409-style "already running" response.
+        """
+        if self.in_progress:
+            return None
+        for record in self._manual_tasks.values():
+            if record["status"] == "running":
+                return None
+
+        task_id = uuid.uuid4().hex[:12]
+        record: dict[str, Any] = {
+            "status": "running",
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "finished_at": None,
+            "stats": None,
+            "error": None,
+        }
+        self._manual_tasks[task_id] = record
+
+        async def _run() -> None:
+            try:
+                response = await self.run_once()
+                record["status"] = "completed"
+                record["stats"] = {
+                    "total": response.stats.total,
+                    "filtered_in": response.stats.filtered_in,
+                    "processing_time_ms": response.stats.processing_time_ms,
+                }
+            except Exception as exc:  # noqa: BLE001 — surfaced via status endpoint
+                logger.exception("Async manual fetch %s failed", task_id)
+                record["status"] = "error"
+                record["error"] = str(exc)
+            finally:
+                record["finished_at"] = datetime.now(timezone.utc).isoformat()
+
+        asyncio.create_task(_run())
+        return task_id
+
+    def manual_task_status(self, task_id: str) -> dict[str, Any] | None:
+        """Return the status record for a manual fetch task, or None."""
+        record = self._manual_tasks.get(task_id)
+        if record is None:
+            return None
+        return {
+            "task_id": task_id,
+            "stage": self._stage if record["status"] == "running" else "idle",
+            **record,
+        }
+
+    @property
     def last_run_at(self) -> datetime | None:
         """Timestamp of the most recent completed run."""
         return self._last_run_at
@@ -96,6 +220,93 @@ class Scheduler:
     def run_count(self) -> int:
         """Total number of completed run_once cycles."""
         return self._run_count
+
+    @property
+    def next_run_at(self) -> datetime | None:
+        """Best-known timestamp for the next automatic scheduler run."""
+        return self._next_run_at
+
+    @property
+    def deferred_until(self) -> datetime | None:
+        """When a peak-pricing-deferred automatic run may resume."""
+        return self._deferred_until
+
+    @property
+    def deferred_reason(self) -> str | None:
+        """Machine-readable reason for an automatic-run deferral."""
+        return self._deferred_reason
+
+    @property
+    def deepseek_offpeak_policy_enabled(self) -> bool:
+        """Whether automatic runs currently use DeepSeek off-peak protection."""
+        return self._config.deepseek_offpeak_only and self.deepseek_may_be_used
+
+    @property
+    def deepseek_may_be_used(self) -> bool:
+        """Whether DeepSeek is the primary provider or a registered fallback."""
+        primary = self._config.provider.name.strip().lower()
+        fallbacks = {name.strip().lower() for name in self._config.extra_providers}
+        return primary == "deepseek" or "deepseek" in fallbacks
+
+    def is_deepseek_peak_pricing(self, now: datetime | None = None) -> bool:
+        """Return whether *now* is inside an announced DeepSeek peak window."""
+        if now is None:
+            now = datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            raise ValueError("Peak-pricing checks require a timezone-aware datetime")
+        local = now.astimezone(self._deepseek_pricing_tz)
+        minute_of_day = local.hour * 60 + local.minute
+        return any(
+            start <= minute_of_day < end
+            for start, end in self._deepseek_peak_windows
+        )
+
+    def next_automatic_run_allowed_at(
+        self, now: datetime | None = None
+    ) -> datetime:
+        """Return the earliest automatic-run time allowed by pricing policy.
+
+        The configured guard starts before each peak window so a multi-stage
+        pipeline is less likely to cross into double pricing.  A small resume
+        buffer avoids boundary/clock-skew surprises after the window ends.
+        """
+        if now is None:
+            now = datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            raise ValueError("Peak-pricing checks require a timezone-aware datetime")
+
+        now_utc = now.astimezone(timezone.utc)
+        if not self.deepseek_offpeak_policy_enabled:
+            return now_utc
+
+        local = now.astimezone(self._deepseek_pricing_tz)
+        local_midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+        guard = self._config.deepseek_peak_guard_minutes
+        resume_buffer = self._config.deepseek_peak_resume_buffer_minutes
+        blocked_intervals: list[tuple[datetime, datetime]] = []
+
+        # Include adjacent dates so a large guard around midnight still works.
+        for day_offset in (-1, 0, 1):
+            day_start = local_midnight + timedelta(days=day_offset)
+            for start, end in self._deepseek_peak_windows:
+                blocked_start = day_start + timedelta(minutes=start - guard)
+                blocked_end = day_start + timedelta(minutes=end + resume_buffer)
+                blocked_intervals.append((blocked_start, blocked_end))
+
+        # Merge overlapping guard/buffer windows so custom large guards still
+        # return the true earliest allowed time in one calculation.
+        merged: list[tuple[datetime, datetime]] = []
+        for start, end in sorted(blocked_intervals):
+            if merged and start <= merged[-1][1]:
+                previous_start, previous_end = merged[-1]
+                merged[-1] = (previous_start, max(previous_end, end))
+            else:
+                merged.append((start, end))
+
+        for start, end in merged:
+            if start <= local < end:
+                return end.astimezone(timezone.utc)
+        return now_utc
 
     # ------------------------------------------------------------------
     # Core lifecycle
@@ -116,9 +327,10 @@ class Scheduler:
         self._running = True
         self._task = asyncio.create_task(self._loop())
         logger.info(
-            "Scheduler started — topics=%s, interval=%dm",
+            "Scheduler started — topics=%s, interval=%dm, deepseek_offpeak_only=%s",
             self._topics,
             self._interval_minutes,
+            self.deepseek_offpeak_policy_enabled,
         )
 
     async def stop(self) -> None:
@@ -135,6 +347,10 @@ class Scheduler:
                 pass
             self._task = None
 
+        self._next_run_at = None
+        self._deferred_until = None
+        self._deferred_reason = None
+
         await self._storage.close()
         logger.info("Scheduler stopped after %d runs", self._run_count)
 
@@ -150,10 +366,14 @@ class Scheduler:
         MCP triggers) can't interleave on the shared aiosqlite connection.
         """
         async with self._run_lock:
-            return await self._run_once_impl()
+            try:
+                return await self._run_once_impl()
+            finally:
+                self._stage = "idle"
 
     async def _run_once_impl(self) -> ProcessResponse:
         logger.info("Scheduler run_once starting (run #%d)", self._run_count + 1)
+        self._stage = "fetch"
 
         # 1. Fetch from all sources concurrently (RSS + native)
         sources = self._registry.by_topics(self._topics)
@@ -184,6 +404,7 @@ class Scheduler:
                 logger.warning("Cross-run dedup check failed, proceeding without dedup")
 
         # 3. Process through pipeline (empty list yields empty response)
+        self._stage = "process"
         if not all_items:
             response = ProcessResponse(
                 status="completed",
@@ -195,6 +416,16 @@ class Scheduler:
                 fb = await self._storage.recent_feedback(limit=12)
             except Exception:
                 fb = []
+            # Relevance-sort BEFORE truncating: items are concatenated in
+            # topic order, so a plain head-cut would silently starve the
+            # last topics (e.g. web3) whenever the batch cap binds.
+            if self._pipeline.profile is not None:
+                try:
+                    all_items, _ = prefilter_items(
+                        all_items, self._pipeline.profile, max_items=len(all_items)
+                    )
+                except Exception:
+                    logger.warning("Scheduler pre-filter failed, keeping fetch order")
             max_items = min(self._config.max_batch_size, PROCESS_REQUEST_ITEM_LIMIT)
             process_items = all_items[:max_items]
             if len(process_items) < len(all_items):
@@ -207,6 +438,7 @@ class Scheduler:
             response = await self._pipeline.process(request, feedback_examples=fb)
 
         # 4. Store results
+        self._stage = "store"
         passed_items = [r for r in response.results if r.filter_result.passed]
         if passed_items:
             try:
@@ -226,6 +458,7 @@ class Scheduler:
                     "key_trends": response.briefing.key_trends,
                     "action_items": response.briefing.action_items,
                     "skip_summary": response.briefing.skip_summary,
+                    "security_alerts": [a.model_dump() for a in response.briefing.security_alerts],
                     "generated_at": datetime.now(timezone.utc).isoformat(),
                     "items_count": response.stats.filtered_in,
                 }
@@ -477,7 +710,7 @@ class Scheduler:
         ``daily_digest_{YYYY-MM-DD}``, and update the marker.
         """
         try:
-            now_local = datetime.now()
+            now_local = datetime.now(timezone.utc).astimezone(self._scheduler_tz)
             today_str = now_local.strftime("%Y-%m-%d")
             target_hour = self._config.daily_summary_hour
 
@@ -553,7 +786,7 @@ class Scheduler:
                 logger.warning("Failed to parse latest_briefing — daily summary will lack narrative")
 
         now_utc = datetime.now(timezone.utc)
-        date_str = datetime.now().strftime("%Y-%m-%d")
+        date_str = now_utc.astimezone(self._scheduler_tz).strftime("%Y-%m-%d")
 
         return {
             "date": date_str,
@@ -577,19 +810,57 @@ class Scheduler:
     # Internal loop
     # ------------------------------------------------------------------
 
+    async def _run_scheduled_once(self) -> ProcessResponse | None:
+        """Run one automatic cycle after applying DeepSeek pricing policy.
+
+        Manual :meth:`run_once` calls deliberately bypass this gate.  The
+        policy is rechecked after acquiring the run lock so an automatic run
+        cannot wait behind a manual run and then start inside a peak window.
+        """
+        while self._running:
+            now = datetime.now(timezone.utc)
+            allowed_at = self.next_automatic_run_allowed_at(now)
+            if allowed_at > now:
+                self._next_run_at = allowed_at
+                self._deferred_until = allowed_at
+                self._deferred_reason = "deepseek_peak_pricing"
+                logger.info(
+                    "Automatic scheduler run deferred for DeepSeek peak pricing until %s",
+                    allowed_at.astimezone(self._deepseek_pricing_tz).isoformat(),
+                )
+                await asyncio.sleep((allowed_at - now).total_seconds())
+                continue
+
+            async with self._run_lock:
+                # A manual run may have held the lock until pricing changed.
+                now = datetime.now(timezone.utc)
+                allowed_at = self.next_automatic_run_allowed_at(now)
+                if allowed_at > now:
+                    self._next_run_at = allowed_at
+                    self._deferred_until = allowed_at
+                    self._deferred_reason = "deepseek_peak_pricing"
+                    continue
+
+                self._next_run_at = now
+                self._deferred_until = None
+                self._deferred_reason = None
+                return await self._run_once_impl()
+        return None
+
     async def _loop(self) -> None:
         """Background loop that calls run_once() on the configured interval."""
         while self._running:
-            # Check daily summary first so it fires near 9am even if the
-            # main fetch interval is long.
-            await self._check_and_run_daily_summary()
-
             try:
-                await self.run_once()
+                response = await self._run_scheduled_once()
+                if response is None:
+                    break
             except Exception:
                 logger.exception("Scheduler cycle #%d failed — will retry next interval", self._run_count + 1)
 
-            # Sleep in small increments so cancellation is responsive
+            nominal_next_run = datetime.now(timezone.utc) + timedelta(
+                minutes=self._interval_minutes,
+            )
+            self._next_run_at = self.next_automatic_run_allowed_at(nominal_next_run)
             try:
                 await asyncio.sleep(self._interval_minutes * 60)
             except asyncio.CancelledError:

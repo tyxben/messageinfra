@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+import time
 
 import httpx
 
@@ -30,12 +31,12 @@ def _get(path: str, params: dict | None = None) -> dict:
         sys.exit(1)
 
 
-def _post(path: str) -> dict:
+def _post(path: str, timeout: float = 120) -> dict:
     url = f"{_base_url()}{path}"
     key = os.environ.get("MESSAGEINFRA_SERVER_KEY", "")
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     try:
-        resp = httpx.post(url, headers=headers, timeout=120)
+        resp = httpx.post(url, headers=headers, timeout=timeout)
         resp.raise_for_status()
         return resp.json()
     except httpx.ConnectError:
@@ -73,6 +74,23 @@ def cmd_briefing(_args):
     print()
     print(data.get("executive_summary", ""))
     print()
+
+    alerts = data.get("security_alerts", [])
+    if alerts:
+        print("🚨 安全预警（高紧急但未经证实，请快速判断）")
+        print("-" * 40)
+        for i, a in enumerate(alerts, 1):
+            print(f"\n  {i}. {a.get('title', '无标题')}")
+            if a.get('url'):
+                print(f"     🔗 {a['url']}")
+            if a.get('source'):
+                print(f"     来源: {a['source']}")
+            score = a.get('credibility_score', 0)
+            level = a.get('credibility_level', 'unknown')
+            print(f"     可信度: {score:.0%} ({level})")
+            for flag in a.get('red_flags', []):
+                print(f"     ⚑ {flag}")
+        print()
 
     must_read = data.get("must_read", [])
     if must_read:
@@ -200,11 +218,56 @@ def cmd_search(args):
             print(f"  {item['summary'][:120]}")
 
 
+_FETCH_STAGE_LABELS = {"fetch": "抓取信息源", "process": "流水线处理", "store": "入库", "idle": "空闲"}
+
+
 def cmd_fetch(_args):
-    """Trigger a manual fetch cycle."""
-    print("⏳ 正在触发抓取...")
-    data = _post("/api/v1/fetch")
-    print(f"✅ 完成: 处理 {data['total']} 条, 通过 {data['filtered_in']} 条, 耗时 {data['processing_time_ms']}ms")
+    """Trigger a manual fetch cycle (async submit + poll until done)."""
+    print("⏳ 正在提交抓取任务...")
+    data = _post("/api/v1/fetch/async")
+    task_id = data["task_id"]
+    if data.get("pricing_warning"):
+        print("⚠️ 本次手动任务在 DeepSeek 高峰计价时段执行，可能按 2 倍价格计费")
+    print(f"任务 {task_id} 已提交（Ctrl+C 只中断等待，任务在服务端继续）")
+    last_stage = None
+    try:
+        while True:
+            time.sleep(3)
+            status = _get(f"/api/v1/fetch/status/{task_id}")
+            state = status.get("status")
+            if state == "running":
+                stage = status.get("stage", "")
+                if stage != last_stage:
+                    print(f"  … {_FETCH_STAGE_LABELS.get(stage, stage)}")
+                    last_stage = stage
+                continue
+            if state == "completed":
+                stats = status.get("stats") or {}
+                print(
+                    f"✅ 完成: 处理 {stats.get('total', 0)} 条, "
+                    f"通过 {stats.get('filtered_in', 0)} 条, "
+                    f"耗时 {stats.get('processing_time_ms', 0)}ms"
+                )
+                return
+            print(f"❌ 抓取失败: {status.get('error', '未知错误')}", file=sys.stderr)
+            sys.exit(1)
+    except KeyboardInterrupt:
+        print(f"\n已停止等待；任务 {task_id} 仍在服务端运行")
+
+
+def cmd_analyze(args):
+    """Generate (or show cached) deep analysis for an item."""
+    item_id = args.item_id.strip()
+    path = f"/api/v1/item/{item_id}/analyze"
+    if getattr(args, "fresh", False):
+        path += "?fresh=true"
+    print("⏳ 深度分析中（首次约 1 分钟）...")
+    data = _post(path, timeout=180)
+    print()
+    print(data.get("analysis", ""))
+    print()
+    meta = "缓存结果" if data.get("cached") else "新生成"
+    print(f"— {meta} · 生成于 {data.get('generated_at', '?')}")
 
 
 def main():
@@ -231,6 +294,10 @@ def main():
 
     sub.add_parser("fetch", help="手动触发一次抓取")
 
+    p_analyze = sub.add_parser("analyze", help="对指定条目生成深度分析")
+    p_analyze.add_argument("item_id", help="条目 ID")
+    p_analyze.add_argument("--fresh", action="store_true", help="忽略缓存重新分析")
+
     args = parser.parse_args()
 
     if args.url:
@@ -247,6 +314,7 @@ def main():
         "trends": cmd_trends,
         "search": cmd_search,
         "fetch": cmd_fetch,
+        "analyze": cmd_analyze,
     }
     cmds[args.command](args)
 

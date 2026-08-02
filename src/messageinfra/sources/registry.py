@@ -75,6 +75,11 @@ CURATED_FEEDS: dict[str, list[dict[str, str]]] = {
         {"url": "https://rsshub.app/zhihu/hot", "name": "知乎热榜 (via RSSHub)"},
         {"url": "https://rsshub.app/weibo/search/hot", "name": "微博热搜 (via RSSHub)"},
         {"url": "https://rsshub.app/cls/telegraph", "name": "财联社电报 (via RSSHub)"},
+        # Chinese AI-media subgroup — reputable domestic AI/tech outlets.
+        {"url": "https://www.jiqizhixin.com/rss", "name": "机器之心"},
+        {"url": "https://rsshub.app/qbitai/category/资讯", "name": "量子位 (via RSSHub)"},
+        {"url": "https://www.ithome.com/rss/", "name": "IT之家"},
+        {"url": "https://rsshub.app/huxiu/article", "name": "虎嗅 (via RSSHub)"},
     ],
     "opensource": [
         {"url": "https://rsshub.app/github/trending/daily/any", "name": "GitHub Trending (via RSSHub)"},
@@ -90,6 +95,28 @@ CURATED_FEEDS: dict[str, list[dict[str, str]]] = {
         {"url": "https://www.nature.com/nature.rss", "name": "Nature"},
         {"url": "https://www.science.org/rss/news_current.xml", "name": "Science Magazine"},
         {"url": "https://rsshub.app/arxiv/search_query=cat:cs.LG&sortBy=submittedDate&sortOrder=descending", "name": "arXiv ML Papers"},
+    ],
+    "web3": [
+        # News
+        {"url": "https://decrypt.co/feed", "name": "Decrypt"},
+        # Public chains / core research
+        {"url": "https://blog.ethereum.org/feed.xml", "name": "Ethereum Blog"},
+        {"url": "https://vitalik.eth.limo/feed.xml", "name": "Vitalik Buterin"},
+        {"url": "https://bitcoinops.org/feed.xml", "name": "Bitcoin Optech"},
+        {"url": "https://medium.com/feed/solana-labs", "name": "Solana Labs"},
+        {"url": "https://medium.com/feed/avalancheavax", "name": "Avalanche"},
+        # Security / vulnerabilities
+        {"url": "https://medium.com/feed/@slowmist", "name": "SlowMist"},
+        {"url": "https://blog.trailofbits.com/feed/", "name": "Trail of Bits"},
+        # Dev tutorials / learning
+        {"url": "https://medium.com/feed/coinmonks", "name": "Coinmonks"},
+    ],
+    "world_model": [
+        # Labs publishing world-model work (Genie, V-JEPA, video models)
+        {"url": "https://deepmind.google/blog/rss.xml", "name": "DeepMind Blog"},
+        {"url": "https://huggingface.co/blog/feed.xml", "name": "Hugging Face Blog"},
+        {"url": "https://rsshub.app/arxiv/search_query=all:%22world%20model%22&sortBy=submittedDate&sortOrder=descending", "name": "arXiv World Model Papers"},
+        {"url": "https://www.reddit.com/r/reinforcementlearning/.rss", "name": "r/reinforcementlearning"},
     ],
 }
 
@@ -146,6 +173,26 @@ NATIVE_SOURCES: dict[str, list[dict]] = {
         {"type": "github", "kwargs": {"max_items": 20}},
         {"type": "lobsters", "kwargs": {"feed": "hottest", "max_items": 15}},
         {"type": "reddit", "kwargs": {"subreddit": "opensource", "sort": "hot", "max_items": 15}},
+    ],
+    "web3": [
+        {"type": "reddit", "kwargs": {"subreddit": "ethereum", "sort": "hot", "max_items": 15}},
+        {"type": "reddit", "kwargs": {"subreddit": "ethdev", "sort": "hot", "max_items": 10}},
+        {"type": "reddit", "kwargs": {"subreddit": "CryptoTechnology", "sort": "hot", "max_items": 10}},
+        # web3 tech is largely open source — track new repos directly
+        {"type": "github", "kwargs": {"language": "solidity", "max_items": 8}},
+        {"type": "github", "kwargs": {"query": "topic:web3", "max_items": 10}},
+        {"type": "serper", "kwargs": {"query": "web3 smart contract vulnerability exploit", "search_type": "news"}, "key": "serper"},
+        {"type": "tavily", "kwargs": {"query": "ethereum layer2 wallet security technology"}, "key": "tavily"},
+    ],
+    "world_model": [
+        {"type": "arxiv", "kwargs": {"query": 'all:"world model" OR all:"world simulator"', "max_items": 15}},
+        {"type": "semanticscholar", "kwargs": {"query": "world models video prediction generation", "max_items": 10}},
+        {"type": "semanticscholar", "kwargs": {"query": "world model reinforcement learning planning", "max_items": 10}},
+        {"type": "reddit", "kwargs": {"subreddit": "reinforcementlearning", "sort": "hot", "max_items": 15}},
+        # world-model research is largely open source — track new repos directly
+        {"type": "github", "kwargs": {"query": "topic:world-model", "max_items": 10}},
+        {"type": "serper", "kwargs": {"query": "world model Genie Sora V-JEPA 世界模型", "search_type": "news"}, "key": "serper"},
+        {"type": "tavily", "kwargs": {"query": "world model video generation spatial intelligence"}, "key": "tavily"},
     ],
 }
 

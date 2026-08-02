@@ -110,6 +110,21 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             if not data.get("available"):
                 return [TextContent(type="text", text=data.get("message", "暂无简报，等待首次生成。"))]
             parts = [f"# 信息简报\n\n{data.get('executive_summary', '')}"]
+            alerts = data.get("security_alerts", [])
+            if alerts:
+                lines = []
+                for a in alerts:
+                    line = (
+                        f"- {a.get('title', '无标题')}"
+                        f"（可信度 {a.get('credibility_score', 0):.0%}，{a.get('credibility_level', 'unknown')}）"
+                    )
+                    if a.get("url"):
+                        line += f" {a['url']}"
+                    flags = a.get("red_flags", [])
+                    if flags:
+                        line += "\n  ⚑ " + "；".join(flags)
+                    lines.append(line)
+                parts.append("\n## 安全预警（高紧急但未经证实，请快速判断）\n" + "\n".join(lines))
             trends = data.get("key_trends", [])
             if trends:
                 parts.append("\n## 关键趋势\n" + "\n".join(f"- {t}" for t in trends))
@@ -235,6 +250,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
         elif name == "trigger_fetch":
             data = await _post("/api/v1/fetch")
+            pricing_note = (
+                "\n- ⚠️ DeepSeek 高峰计价：本次手动任务可能按 2 倍价格计费"
+                if data.get("pricing_warning")
+                else ""
+            )
             return [
                 TextContent(
                     type="text",
@@ -243,6 +263,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                         f"- 处理: {data.get('total', 0)} 条\n"
                         f"- 通过筛选: {data.get('filtered_in', 0)} 条\n"
                         f"- 耗时: {data.get('processing_time_ms', 0)}ms"
+                        f"{pricing_note}"
                     ),
                 )
             ]

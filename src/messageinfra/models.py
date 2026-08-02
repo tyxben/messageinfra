@@ -326,6 +326,28 @@ class MustReadItem(BaseModel):
     urgency: str = "medium"
 
 
+class SecurityAlert(BaseModel):
+    """A high-urgency but low-credibility security item surfaced for quick judgment."""
+
+    title: str = ""
+    url: str = ""
+    source: str = ""
+    summary: str = ""  # One-line summary of the claim
+    urgency: str = "high"
+    credibility_score: float = Field(ge=0.0, le=1.0, default=0.0)
+    credibility_level: str = ""
+    red_flags: list[str] = Field(default_factory=list)
+    topics: list[str] = Field(default_factory=list)
+
+
+class RelatedItem(BaseModel):
+    """A source message referenced by a topic insight."""
+
+    title: str = ""
+    url: str = ""
+    source: str = ""
+
+
 class TopicInsight(BaseModel):
     """Deep analysis of a topic area."""
 
@@ -333,6 +355,7 @@ class TopicInsight(BaseModel):
     summary: str = ""  # 2-3 sentence analysis of what's happening
     implications: str = ""  # What this means for the user's work
     items_count: int = 0
+    related: list[RelatedItem] = Field(default_factory=list)  # Source messages with clickable URLs
 
 
 class BriefingOverview(BaseModel):
@@ -344,6 +367,8 @@ class BriefingOverview(BaseModel):
     key_trends: list[str] = Field(default_factory=list)
     action_items: list[str] = Field(default_factory=list)
     skip_summary: str = ""  # Brief note on what was skipped and why
+    # Deterministically extracted: high-urgency + low-credibility security items
+    security_alerts: list[SecurityAlert] = Field(default_factory=list)
 
 
 class PersonalizationItemOutput(BaseModel):

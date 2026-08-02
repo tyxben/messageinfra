@@ -304,6 +304,46 @@ class Storage:
             for r in rows
         ]
 
+    async def get_item(self, item_id: str) -> dict[str, Any] | None:
+        """Return the full merged record for a single item, or None if absent.
+
+        Selects the row from ``items`` and parses its JSON-encoded columns.
+        ``original_json`` holds the source :class:`InfoItem` payload (content,
+        title, url, metadata, …), exposed under the ``original`` key so callers
+        can recover the raw content/metadata.  The flat columns carry the
+        processed fields (urgency, scores, summary_short, action, …).
+        """
+        if not item_id:
+            return None
+        cursor = await self.db.execute(
+            "SELECT * FROM items WHERE id = ? LIMIT 1", (item_id,)
+        )
+        columns = [desc[0] for desc in cursor.description]
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+
+        record: dict[str, Any] = dict(zip(columns, row))
+
+        # Parse the JSON-encoded columns into native structures.
+        try:
+            record["topics"] = json.loads(record.get("topics_json") or "[]")
+        except (json.JSONDecodeError, TypeError):
+            record["topics"] = []
+
+        original: dict[str, Any] = {}
+        raw = record.get("original_json")
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    original = parsed
+            except (json.JSONDecodeError, TypeError):
+                original = {}
+        record["original"] = original
+
+        return record
+
     async def recent_items(
         self, limit: int = 20, source: str | None = None
     ) -> list[dict[str, Any]]:

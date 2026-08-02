@@ -106,7 +106,7 @@ async def fetch_and_process(
     registry = SourceRegistry(source_keys=cfg.source_keys)
 
     # Fetch from all sources (RSS + native) concurrently
-    topics = topics or ["tech", "ai"]
+    topics = topics or ["ai", "tech", "agent_safety", "china", "web3"]
     sources = registry.by_topics(topics)
     all_items = await SourceRegistry.fetch_concurrent(sources)
 

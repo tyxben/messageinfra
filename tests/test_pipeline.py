@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from messageinfra.config import Config
+from messageinfra.config import Config, ProviderConfig
 from messageinfra.models import (
     AnalyzeOutput,
     ClassifyOutput,
@@ -48,6 +48,18 @@ def _pipeline_with_mock(runtime_mock) -> Pipeline:
     p = Pipeline(cfg)
     p._runtime = runtime_mock
     return p
+
+
+def test_runtime_uses_configured_default_provider() -> None:
+    cfg = Config(provider=ProviderConfig(name="openai", model="gpt-test"))
+    pipeline = Pipeline(cfg)
+
+    with patch("messageinfra.pipeline.arcana.Runtime") as runtime_ctor:
+        assert pipeline.runtime is runtime_ctor.return_value
+
+    runtime_config = runtime_ctor.call_args.kwargs["config"]
+    assert runtime_config.default_provider == "openai"
+    assert runtime_config.default_model == "gpt-test"
 
 
 # ---------------------------------------------------------------------------
@@ -694,3 +706,147 @@ class TestFeedbackThreading:
         resp = await p.process(ProcessRequest(items=items, skip_prefilter=True))
         assert resp.status == "completed"
         assert "## 历史反馈" not in captured["personalize_goals"][0]
+
+
+class TestDeepAnalyze:
+    async def test_returns_analysis_text(self):
+        runtime = AsyncMock()
+        runtime.budget_remaining_usd = None
+        runtime.run = AsyncMock(
+            return_value=FakeRunResult(parsed=None, success=True, output="## 核心详解\n这是一段深度分析。")
+        )
+        p = _pipeline_with_mock(runtime)
+        text = await p.deep_analyze(
+            title="T", source="S", url="https://e.com", content="正文内容", topics=["ai"],
+        )
+        assert "深度分析" in text
+        # profile not loaded (autouse fixture returns None) — goal still built
+        goal = runtime.run.call_args.args[0]
+        assert "正文内容" in goal
+        assert "Title: T" in goal
+
+    async def test_content_truncated(self):
+        runtime = AsyncMock()
+        runtime.budget_remaining_usd = None
+        runtime.run = AsyncMock(
+            return_value=FakeRunResult(parsed=None, success=True, output="ok")
+        )
+        p = _pipeline_with_mock(runtime)
+        await p.deep_analyze(
+            title="T", source="S", url="", content="x" * 50000,
+        )
+        goal = runtime.run.call_args.args[0]
+        assert len(goal) < 50000
+
+    async def test_run_failure_raises(self):
+        runtime = AsyncMock()
+        runtime.budget_remaining_usd = None
+        runtime.run = AsyncMock(return_value=FakeRunResult(parsed=None, success=False))
+        p = _pipeline_with_mock(runtime)
+        with pytest.raises(RuntimeError, match="Deep analysis"):
+            await p.deep_analyze(title="T", source="S", url="", content="c")
+
+    async def test_budget_exhausted_raises(self):
+        runtime = AsyncMock()
+        runtime.budget_remaining_usd = 0.0
+        p = _pipeline_with_mock(runtime)
+        with pytest.raises(RuntimeError, match="budget"):
+            await p.deep_analyze(title="T", source="S", url="", content="c")
+
+    async def test_think_tags_stripped(self):
+        runtime = AsyncMock()
+        runtime.budget_remaining_usd = None
+        runtime.run = AsyncMock(
+            return_value=FakeRunResult(
+                parsed=None, success=True,
+                output="<think>推理过程</think>\n## 核心详解\n干净内容。",
+            )
+        )
+        p = _pipeline_with_mock(runtime)
+        text = await p.deep_analyze(title="T", source="S", url="", content="c")
+        assert "<think>" not in text
+        assert "干净内容" in text
+
+
+class TestWeb3Summarize:
+    _CATEGORIES = {
+        "vuln": [{"title": "DeFi exploited", "source": "SlowMist", "summary": "协议被攻击", "credibility_score": 0.3}],
+        "chain": [{"title": "Eth upgrade", "source": "Ethereum Blog", "summary": "主网升级", "credibility_score": 0.9}],
+        "wallet": [],
+        "tech": [],
+    }
+
+    async def test_returns_summary_text(self):
+        runtime = AsyncMock()
+        runtime.budget_remaining_usd = None
+        runtime.run = AsyncMock(
+            return_value=FakeRunResult(parsed=None, success=True, output="## 概览\n本期总结内容。")
+        )
+        p = _pipeline_with_mock(runtime)
+        text = await p.web3_summarize(self._CATEGORIES)
+        assert "本期总结" in text
+        goal = runtime.run.call_args.args[0]
+        assert "DeFi exploited" in goal
+        assert "（本期无条目）" in goal  # wallet/tech empty sections noted
+
+    async def test_think_tags_stripped(self):
+        runtime = AsyncMock()
+        runtime.budget_remaining_usd = None
+        runtime.run = AsyncMock(
+            return_value=FakeRunResult(parsed=None, success=True, output="<think>x</think>干净总结")
+        )
+        p = _pipeline_with_mock(runtime)
+        text = await p.web3_summarize(self._CATEGORIES)
+        assert "<think>" not in text
+
+    async def test_failure_raises(self):
+        runtime = AsyncMock()
+        runtime.budget_remaining_usd = None
+        runtime.run = AsyncMock(return_value=FakeRunResult(parsed=None, success=False))
+        p = _pipeline_with_mock(runtime)
+        with pytest.raises(RuntimeError, match="Web3 summary"):
+            await p.web3_summarize(self._CATEGORIES)
+
+    async def test_budget_exhausted_raises(self):
+        runtime = AsyncMock()
+        runtime.budget_remaining_usd = 0.0
+        p = _pipeline_with_mock(runtime)
+        with pytest.raises(RuntimeError, match="budget"):
+            await p.web3_summarize(self._CATEGORIES)
+
+
+# ---------------------------------------------------------------------------
+# _fix_parse_error — enum normalization must not mangle free text
+# ---------------------------------------------------------------------------
+
+
+class TestFixParseError:
+    def test_enum_keys_are_normalized(self) -> None:
+        from messageinfra.pipeline import _fix_parse_error
+
+        raw = '{"urgency": "High", "sentiment": "Very Negative", "info_type": "News"}'
+        data = _fix_parse_error(raw, ValueError("boom"))
+        assert data["urgency"] == "high"
+        assert data["sentiment"] == "very_negative"
+        assert data["info_type"] == "news"
+
+    def test_free_text_is_left_untouched(self) -> None:
+        from messageinfra.pipeline import _fix_parse_error
+
+        raw = (
+            '{"title": "Stateless MCP Has Recaptured My Interest", '
+            '"url": "https://Example.com/SomePath?q=A B", '
+            '"summary": "MCP 生态进入 stateless 时代 - 重大改动", '
+            '"must_read": [{"title": "Keep My Spaces", "urgency": "Medium"}]}'
+        )
+        data = _fix_parse_error(raw, ValueError("boom"))
+        assert data["title"] == "Stateless MCP Has Recaptured My Interest"
+        assert data["url"] == "https://Example.com/SomePath?q=A B"
+        assert data["summary"] == "MCP 生态进入 stateless 时代 - 重大改动"
+        assert data["must_read"][0]["title"] == "Keep My Spaces"
+        assert data["must_read"][0]["urgency"] == "medium"
+
+    def test_invalid_json_returns_none(self) -> None:
+        from messageinfra.pipeline import _fix_parse_error
+
+        assert _fix_parse_error("not json at all", ValueError("boom")) is None

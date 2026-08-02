@@ -2,11 +2,6 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# System deps for aiosqlite and feedparser
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    && rm -rf /var/lib/apt/lists/*
-
 # Copy and install deps
 COPY pyproject.toml README.md ./
 COPY src/ src/

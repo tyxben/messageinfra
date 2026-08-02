@@ -230,6 +230,57 @@ class TestStorageQueries:
 
 
 # ---------------------------------------------------------------------------
+# get_item (single-item detail)
+# ---------------------------------------------------------------------------
+
+
+class TestStorageGetItem:
+    async def test_get_item_not_found(self, tmp_db_path):
+        async with Storage(tmp_db_path) as store:
+            assert await store.get_item("no-such-id") is None
+
+    async def test_get_item_empty_id(self, tmp_db_path):
+        async with Storage(tmp_db_path) as store:
+            assert await store.get_item("") is None
+
+    async def test_get_item_returns_merged_record(self, tmp_db_path):
+        async with Storage(tmp_db_path) as store:
+            item = make_processed_item(content="detail body")
+            item.classification = Classification(
+                topics=["ai", "tech"], urgency=Urgency.HIGH,
+            )
+            item.analysis = Analysis(
+                entities=[Entity(text="Acme", entity_type="org")],
+                sentiment=Sentiment.POSITIVE,
+                intent="inform",
+                summary_short="short sum",
+                summary_long="much longer summary",
+            )
+            item.integration = IntegrationResult(cluster_id="c42")
+            item.personalization = PersonalizationResult(
+                relevance_score=0.7, priority=1, action="must_read",
+                opinion="worth it", connection="ties to your work",
+            )
+            await store.save_item(item)
+
+            rec = await store.get_item(item.id)
+            assert rec is not None
+            # Flat columns
+            assert rec["id"] == item.id
+            assert rec["source"] == item.original.source
+            assert rec["urgency"] == "high"
+            assert rec["summary_short"] == "short sum"
+            assert rec["cluster_id"] == "c42"
+            assert rec["action"] == "must_read"
+            assert rec["priority"] == 1
+            # Parsed topics list
+            assert rec["topics"] == ["ai", "tech"]
+            # original payload parsed from original_json (the InfoItem)
+            assert rec["original"]["content"] == "detail body"
+            assert rec["original"]["title"] == item.original.title
+
+
+# ---------------------------------------------------------------------------
 # Memory helpers
 # ---------------------------------------------------------------------------
 
