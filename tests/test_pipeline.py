@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from messageinfra.config import Config, ProviderConfig
+from messageinfra.config import BudgetConfig, Config, ProviderConfig
 from messageinfra.models import (
     AnalyzeOutput,
     ClassifyOutput,
@@ -61,6 +62,111 @@ def test_runtime_uses_configured_default_provider() -> None:
     runtime_config = runtime_ctor.call_args.kwargs["config"]
     assert runtime_config.default_provider == "openai"
     assert runtime_config.default_model == "gpt-test"
+
+
+def test_runtime_built_without_bound_budget() -> None:
+    """No Budget may be bound to the long-lived Runtime: arcana 1.0 enforces
+    it per run() while draining runtime.budget_remaining_usd against lifetime
+    spend — once the lifetime total hit the cap, later stages were skipped
+    permanently.  Budgets are per-request now (see TestRequestBudget)."""
+    pipeline = Pipeline(Config())
+
+    with patch("messageinfra.pipeline.arcana.Runtime") as runtime_ctor:
+        pipeline.runtime
+
+    assert "budget" not in runtime_ctor.call_args.kwargs
+
+
+# ---------------------------------------------------------------------------
+# Pipeline — per-request LLM budget
+# ---------------------------------------------------------------------------
+
+
+def _expensive_runtime(cost_per_batch: float) -> AsyncMock:
+    """Happy-path mock runtime whose every batch bills *cost_per_batch* USD."""
+    runtime = build_mock_runtime(
+        filter_output=make_filter_output(1, passed=True, score=0.8),
+        classify_output=make_classify_output(1),
+        analyze_output=make_analyze_output(1),
+        integrate_output=make_integrate_output(1),
+        personalize_output=make_personalize_output(1),
+    )
+    inner = runtime.run_batch.side_effect
+
+    async def _billing_batch(tasks, *, concurrency=5):
+        batch = await inner(tasks, concurrency=concurrency)
+        batch.total_cost_usd = cost_per_batch
+        return batch
+
+    runtime.run_batch = AsyncMock(side_effect=_billing_batch)
+    return runtime
+
+
+class TestRequestBudget:
+    async def test_process_passes_budget_to_every_run(self):
+        """Every run/run_batch task receives a fresh arcana Budget derived
+        from the config, created per process() call."""
+        runtime = build_mock_runtime(
+            filter_output=make_filter_output(1, passed=True, score=0.8),
+            classify_output=make_classify_output(1),
+            analyze_output=make_analyze_output(1),
+            integrate_output=make_integrate_output(1),
+        )
+        p = _pipeline_with_mock(runtime)
+        created = []
+
+        def _budget_factory(**kw):
+            created.append(SimpleNamespace(**kw))
+            return created[-1]
+
+        with patch("messageinfra.pipeline.arcana.Budget", side_effect=_budget_factory):
+            resp = await p.process(ProcessRequest(items=[make_item()]))
+
+        assert resp.status == "completed"
+        assert created, "no per-run Budget was created"
+        cap = p.config.budget.max_cost_usd
+        assert all(b.max_cost_usd <= cap for b in created)
+        # Every batch task dict carried a budget through to run_batch…
+        assert runtime.run_batch.call_args_list
+        for call in runtime.run_batch.call_args_list:
+            tasks = call.args[0]
+            assert tasks and all("budget" in t for t in tasks)
+        # …and every direct run() call (integrator) got one as a kwarg.
+        assert runtime.run.call_args_list
+        for call in runtime.run.call_args_list:
+            assert call.kwargs.get("budget") is not None
+
+    async def test_stage_gate_uses_per_request_spend(self):
+        """Once this request's spend hits the cap, later stages are skipped
+        (the mid-pipeline budget check path still works)."""
+        # Default cap is $1.00; the filter batch alone bills $5.
+        runtime = _expensive_runtime(cost_per_batch=5.0)
+        p = _pipeline_with_mock(runtime)
+        resp = await p.process(ProcessRequest(items=[make_item()]))
+
+        assert resp.results[0].filter_result.passed is True  # filter itself ran
+        assert resp.results[0].classification is None  # parallel stage gated off
+
+    async def test_budget_resets_between_requests(self):
+        """Spending the cap in one request must not gate the next request —
+        the old Runtime-bound budget drained against lifetime spend and never
+        recovered."""
+        runtime = _expensive_runtime(cost_per_batch=0.6)
+        p = _pipeline_with_mock(runtime)
+        p._profile = UserProfile(name="Ty", role="dev")
+        req = ProcessRequest(items=[make_item()])
+
+        r1 = await p.process(req)
+        r2 = await p.process(req)
+
+        # Each request: filter ($0.6) passes the gate, the parallel stage runs
+        # (spend hits $2.4 > $1 cap), so personalization is gated off.
+        assert r1.results[0].classification is not None
+        assert r1.results[0].personalization is None
+        # The second request starts with a fresh budget — not permanently
+        # exhausted — so its parallel stage runs again.
+        assert r2.results[0].classification is not None
+        assert r2.results[0].personalization is None
 
 
 # ---------------------------------------------------------------------------
@@ -845,9 +951,12 @@ class TestDeepAnalyze:
             await p.deep_analyze(title="T", source="S", url="", content="c")
 
     async def test_budget_exhausted_raises(self):
+        # Budgets are per-request now: "exhausted" for a standalone call
+        # means the configured cap leaves nothing to spend.
         runtime = AsyncMock()
-        runtime.budget_remaining_usd = 0.0
+        runtime.budget_remaining_usd = None
         p = _pipeline_with_mock(runtime)
+        p.config = Config(budget=BudgetConfig(max_cost_usd=0.0))
         with pytest.raises(RuntimeError, match="budget"):
             await p.deep_analyze(title="T", source="S", url="", content="c")
 
@@ -907,8 +1016,9 @@ class TestWeb3Summarize:
 
     async def test_budget_exhausted_raises(self):
         runtime = AsyncMock()
-        runtime.budget_remaining_usd = 0.0
+        runtime.budget_remaining_usd = None
         p = _pipeline_with_mock(runtime)
+        p.config = Config(budget=BudgetConfig(max_cost_usd=0.0))
         with pytest.raises(RuntimeError, match="budget"):
             await p.web3_summarize(self._CATEGORIES)
 
@@ -966,3 +1076,43 @@ class TestFixParseError:
         from messageinfra.pipeline import _fix_parse_error
 
         assert _fix_parse_error("<think>truncated reasoning...", ValueError("boom")) is None
+
+    def test_braces_inside_strings_do_not_truncate(self) -> None:
+        """A '}' inside a string value must not end JSON extraction early —
+        the old brace counter returned None for this stable, valid payload."""
+        from messageinfra.pipeline import _fix_parse_error
+
+        raw = '{"executive_summary":"Use } token","must_read":[]}'
+        data = _fix_parse_error(raw, ValueError("boom"))
+        assert data is not None
+        assert data["executive_summary"] == "Use } token"
+        assert data["must_read"] == []
+
+    def test_nested_template_braces_in_strings(self) -> None:
+        from messageinfra.pipeline import _fix_parse_error
+
+        raw = '{"a": "use {name} and }x{", "b": 1}'
+        data = _fix_parse_error(raw, ValueError("boom"))
+        assert data == {"a": "use {name} and }x{", "b": 1}
+
+    def test_escaped_quotes_and_braces_in_strings(self) -> None:
+        from messageinfra.pipeline import _fix_parse_error
+
+        raw = '{"summary": "she said \\"hi } there\\" loudly", "urgency": "High"}'
+        data = _fix_parse_error(raw, ValueError("boom"))
+        assert data["summary"] == 'she said "hi } there" loudly'
+        assert data["urgency"] == "high"  # enum normalization still applies
+
+    def test_trailing_comma_with_brace_in_string(self) -> None:
+        """Trailing-comma fallback still applies when raw_decode fails."""
+        from messageinfra.pipeline import _fix_parse_error
+
+        raw = '{"a": "x } y", "b": [1, 2,],}'
+        data = _fix_parse_error(raw, ValueError("boom"))
+        assert data == {"a": "x } y", "b": [1, 2]}
+
+    def test_trailing_text_after_json_ignored(self) -> None:
+        from messageinfra.pipeline import _fix_parse_error
+
+        data = _fix_parse_error('{"a": 1} and some trailing prose', ValueError("boom"))
+        assert data == {"a": 1}

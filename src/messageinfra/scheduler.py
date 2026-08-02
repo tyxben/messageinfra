@@ -40,6 +40,7 @@ from .models import (
 from .pipeline import Pipeline, _fix_parse_error
 from .prefilter import prefilter_items
 from .profile import profile_to_prompt
+from .sources.base import BaseHTTPSource
 from .sources.registry import SourceRegistry, _safe_error
 from .storage import Storage
 from .trend import TrendAnalyzer
@@ -53,12 +54,21 @@ BEIJING_TIMEZONE = timezone(timedelta(hours=8), name="Asia/Shanghai")
 # Reasoning models spend most of their budget thinking, so keep this small.
 DAILY_SUMMARY_ITEM_LIMIT = 12
 
+# Default max_tokens for the narrative's single-shot chat call.  Reasoning
+# models burn tokens on thinking before answering, so keep this generous.
+NARRATIVE_MAX_TOKENS = 8000
+
 # Providers usable for the narrative's direct single-shot calls
 # (OpenAI-compatible chat APIs).
 _PROVIDER_BASE_URLS = {
     "minimax": "https://api.minimaxi.com/v1",
     "deepseek": "https://api.deepseek.com/v1",
     "openai": "https://api.openai.com/v1",
+    # Anthropic's official OpenAI-compatibility layer (chat completions
+    # shape).  Caveat: ``response_format`` is ignored on this endpoint, so
+    # JSON output relies on the prompt instruction plus the salvage parsing
+    # in _fix_parse_error.
+    "anthropic": "https://api.anthropic.com/v1",
 }
 # Model used when the provider serves as a fallback (the primary provider's
 # model comes from config).
@@ -66,6 +76,7 @@ _PROVIDER_DEFAULT_MODELS = {
     "minimax": "MiniMax-M3",
     "deepseek": "deepseek-v4-flash",
     "openai": "gpt-4o-mini",
+    "anthropic": "claude-sonnet-4-5",
 }
 # Polite delay (seconds) before each Semantic Scholar recommendations call.
 S2_POLITE_DELAY = 1.0
@@ -73,9 +84,27 @@ S2_POLITE_DELAY = 1.0
 # records are evicted beyond this so long-running processes don't grow
 # _manual_tasks without bound.
 MANUAL_TASK_HISTORY_LIMIT = 50
+# Max seconds stop() waits for cancelled manual-fetch tasks to exit before
+# closing storage anyway.
+MANUAL_TASK_CANCEL_TIMEOUT = 5.0
 S2_RECOMMENDATIONS_URL = (
     "https://api.semanticscholar.org/recommendations/v1/papers/forpaper/ARXIV:{arxiv_id}"
 )
+
+
+def daily_digest_date(
+    now: datetime | None = None, tz: timezone = BEIJING_TIMEZONE
+) -> str:
+    """Return the daily-digest date key (``YYYY-MM-DD``) for *now* in *tz*.
+
+    Daily digests are keyed by the scheduler's timezone (Beijing), NOT the
+    host's local timezone, so the ``daily_digest_{date}`` memory key stays
+    stable regardless of where the process runs.  Everything that reads or
+    writes a daily digest should derive the date through this function.
+    """
+    if now is None:
+        now = datetime.now(timezone.utc)
+    return now.astimezone(tz).strftime("%Y-%m-%d")
 
 
 def _parse_clock_minutes(value: str) -> int:
@@ -123,14 +152,22 @@ class Scheduler:
         self,
         config: Config | None = None,
         topics: list[str] | None = None,
-        interval_minutes: int = 720,
-        storage_path: str = "messageinfra.db",
+        interval_minutes: int | None = None,
+        storage_path: str | None = None,
         profile=None,
     ) -> None:
         self._config = config or Config.from_env()
         self._topics = topics or ["ai", "tech", "agent_safety", "china", "web3", "world_model", "agent_identity"]
-        self._interval_minutes = interval_minutes
-        self._storage_path = storage_path
+        # Explicit constructor args win; fall back to the Config fields so
+        # Config(scheduler_interval_minutes=...) / storage.db_path take effect.
+        self._interval_minutes = (
+            interval_minutes
+            if interval_minutes is not None
+            else self._config.scheduler_interval_minutes
+        )
+        self._storage_path = (
+            storage_path if storage_path is not None else self._config.storage.db_path
+        )
 
         # DeepSeek pricing is defined in Beijing time.  Use a fixed UTC+8
         # offset so this invariant cannot drift with host/container timezone
@@ -163,6 +200,13 @@ class Scheduler:
         self._stage = "idle"
         # Async manual-fetch task registry: task_id -> status record.
         self._manual_tasks: dict[str, dict[str, Any]] = {}
+        # Live handles for the asyncio tasks spawned by trigger_manual, so
+        # stop() can cancel them before closing storage.  Entries remove
+        # themselves via a done callback.
+        self._manual_async_tasks: set[asyncio.Task[None]] = set()
+        # Single-flight guard for daily-summary generation: the automatic
+        # daily job and a manual HTTP refresh must not generate concurrently.
+        self._daily_summary_lock = asyncio.Lock()
 
     def set_storage(self, storage: Storage) -> None:
         """Rebind the scheduler AND its trend analyzer to a shared storage.
@@ -173,6 +217,19 @@ class Scheduler:
         """
         self._storage = storage
         self._trend.storage = storage
+
+    def _apply_http_timeout(self, sources: list) -> None:
+        """Apply ``config.http_timeout`` to freshly built HTTP sources.
+
+        ``SourceRegistry`` has no timeout parameter (only
+        ``max_items_per_source``-style limits), so the scheduler — the
+        config-owning caller — sets the timeout on each source before its
+        lazy httpx client is created (``BaseHTTPSource._ensure_client``
+        reads ``_timeout`` on first use).
+        """
+        for source in sources:
+            if isinstance(source, BaseHTTPSource):
+                source._timeout = self._config.http_timeout
 
     # ------------------------------------------------------------------
     # Public properties
@@ -230,6 +287,12 @@ class Scheduler:
                     "filtered_in": response.stats.filtered_in,
                     "processing_time_ms": response.stats.processing_time_ms,
                 }
+            except asyncio.CancelledError:
+                # Cancelled by stop() — mark the record so the status
+                # endpoint doesn't show a forever-"running" task.
+                record["status"] = "cancelled"
+                record["error"] = "cancelled on scheduler stop"
+                raise
             except Exception as exc:  # noqa: BLE001 — surfaced via status endpoint
                 logger.exception("Async manual fetch %s failed", task_id)
                 record["status"] = "error"
@@ -239,7 +302,9 @@ class Scheduler:
             finally:
                 record["finished_at"] = datetime.now(timezone.utc).isoformat()
 
-        asyncio.create_task(_run())
+        task = asyncio.create_task(_run())
+        self._manual_async_tasks.add(task)
+        task.add_done_callback(self._manual_async_tasks.discard)
         return task_id
 
     def _prune_manual_tasks(self) -> None:
@@ -393,6 +458,10 @@ class Scheduler:
 
     async def stop(self) -> None:
         """Stop the scheduler and clean up resources."""
+        # Cancel outstanding manual fetch tasks FIRST so they cannot keep
+        # running (and touching storage) after storage is closed below.
+        await self._cancel_manual_tasks()
+
         if not self._running:
             return
 
@@ -411,6 +480,29 @@ class Scheduler:
 
         await self._storage.close()
         logger.info("Scheduler stopped after %d runs", self._run_count)
+
+    async def _cancel_manual_tasks(self) -> None:
+        """Cancel unfinished manual-fetch tasks and wait for them to exit.
+
+        Bounded by :data:`MANUAL_TASK_CANCEL_TIMEOUT` so a task stuck in an
+        uninterruptible call cannot block shutdown indefinitely.
+        """
+        pending = [t for t in self._manual_async_tasks if not t.done()]
+        if not pending:
+            return
+        for task in pending:
+            task.cancel()
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*pending, return_exceptions=True),
+                timeout=MANUAL_TASK_CANCEL_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "%d manual fetch task(s) did not exit within %.1fs of cancel",
+                len(pending),
+                MANUAL_TASK_CANCEL_TIMEOUT,
+            )
 
     # ------------------------------------------------------------------
     # Single cycle
@@ -435,6 +527,7 @@ class Scheduler:
 
         # 1. Fetch from all sources concurrently (RSS + native)
         sources = self._registry.by_topics(self._topics)
+        self._apply_http_timeout(sources)
         all_items, health_list = await SourceRegistry.fetch_with_health(sources)
 
         # 1b. Persist per-source health BEFORE dedup mutates items, so the
@@ -492,7 +585,10 @@ class Scheduler:
                     len(all_items),
                     len(process_items),
                 )
-            request = ProcessRequest(items=process_items)
+            request = ProcessRequest(
+                items=process_items,
+                filter_threshold=self._config.filter_threshold,
+            )
             response = await self._pipeline.process(request, feedback_examples=fb)
 
         # 4. Store results
@@ -769,7 +865,7 @@ class Scheduler:
         """
         try:
             now_local = datetime.now(timezone.utc).astimezone(self._scheduler_tz)
-            today_str = now_local.strftime("%Y-%m-%d")
+            today_str = daily_digest_date(now_local, tz=self._scheduler_tz)
             target_hour = self._config.daily_summary_hour
 
             if now_local.hour < target_hour:
@@ -779,8 +875,10 @@ class Scheduler:
             if last_date == today_str:
                 return  # Already generated today
 
-            digest = await self._generate_daily_summary()
+            digest = await self.generate_daily_summary_singleflight()
             if digest is None:
+                # Either generation failed or a manual refresh is already
+                # generating — retry on the next iteration.
                 return
 
             import json
@@ -795,6 +893,19 @@ class Scheduler:
         except Exception:
             logger.exception("Daily summary check failed — will retry next iteration")
 
+    async def generate_daily_summary_singleflight(self) -> dict[str, Any] | None:
+        """Generate the daily digest under a single-flight lock.
+
+        Returns the digest payload, or None immediately when another caller
+        (automatic daily job or a concurrent manual refresh) is already
+        generating — callers should map that to a "generation in progress"
+        response instead of starting a second LLM narrative.
+        """
+        if self._daily_summary_lock.locked():
+            return None
+        async with self._daily_summary_lock:
+            return await self._generate_daily_summary()
+
     async def _generate_daily_summary(self) -> dict[str, Any] | None:
         """Build the daily digest payload covering the past 24 hours.
 
@@ -803,7 +914,10 @@ class Scheduler:
         personalizer prompt over the whole window.  Falls back to reusing
         the most recent ``latest_briefing`` from memory when the window is
         empty or the LLM call is unavailable/fails, so the daily summary is
-        never blocked by LLM issues.
+        never blocked by LLM issues.  The payload's ``narrative_source``
+        field records which path produced the narrative (``"fresh"`` LLM
+        narrative vs ``"briefing_copy"`` fallback) so consumers can tell a
+        reused briefing apart from a newly generated one.
         """
         import json
 
@@ -826,6 +940,7 @@ class Scheduler:
 
         narrative = await self._generate_narrative(items) if items else None
         if narrative is not None:
+            narrative_source = "fresh"
             executive_summary = narrative.executive_summary or ""
             must_read = [m.model_dump() for m in narrative.must_read]
             topic_insights = [t.model_dump() for t in narrative.topic_insights]
@@ -835,6 +950,7 @@ class Scheduler:
             await self._attach_related_papers(must_read, items)
         else:
             # Fallback: reuse the latest briefing for narrative content
+            narrative_source = "briefing_copy"
             executive_summary = ""
             must_read = []
             topic_insights = []
@@ -856,12 +972,13 @@ class Scheduler:
                     logger.warning("Failed to parse latest_briefing — daily summary will lack narrative")
 
         now_utc = datetime.now(timezone.utc)
-        date_str = now_utc.astimezone(self._scheduler_tz).strftime("%Y-%m-%d")
+        date_str = daily_digest_date(now_utc, tz=self._scheduler_tz)
 
         return {
             "date": date_str,
             "generated_at": now_utc.isoformat(),
             "items_count": len(items),
+            "narrative_source": narrative_source,
             "executive_summary": executive_summary,
             "must_read": must_read,
             "topic_insights": topic_insights,
@@ -879,7 +996,12 @@ class Scheduler:
     _URGENCY_RANK = {"high": 0, "medium": 1, "low": 2}
 
     async def _llm_json_call(
-        self, provider: str, system: str, user: str
+        self,
+        provider: str,
+        system: str,
+        user: str,
+        *,
+        max_tokens: int = NARRATIVE_MAX_TOKENS,
     ) -> BriefingOverview | None:
         """Single-shot OpenAI-compatible chat call for the daily narrative.
 
@@ -909,7 +1031,7 @@ class Scheduler:
                 ],
                 response_format={"type": "json_object"},
                 # Reasoning models burn tokens on thinking before answering.
-                max_tokens=8000,
+                max_tokens=max_tokens,
             )
             raw = resp.choices[0].message.content or ""
         finally:
@@ -936,7 +1058,30 @@ class Scheduler:
         :data:`DAILY_SUMMARY_ITEM_LIMIT` items (high urgency first, then
         most recent).  Returns None when every provider fails so the caller
         can fall back to copying latest_briefing.
+
+        Budget note: this path calls provider SDKs directly, bypassing
+        arcana's runtime budget metering — there is no price table here, so
+        exact cost accounting is impossible.  BudgetConfig is therefore
+        enforced as an on/off + size constraint only: ``max_cost_usd <= 0``
+        or ``max_tokens <= 0`` disables the narrative entirely (caller falls
+        back to the briefing copy), and a positive ``max_tokens`` caps the
+        per-call completion budget at ``min(NARRATIVE_MAX_TOKENS,
+        max_tokens)``.
         """
+        budget = self._config.budget
+        if budget.max_cost_usd <= 0:
+            logger.info(
+                "Narrative skipped — budget.max_cost_usd=%s disables paid LLM calls",
+                budget.max_cost_usd,
+            )
+            return None
+        if budget.max_tokens <= 0:
+            logger.info(
+                "Narrative skipped — budget.max_tokens=%s leaves no token budget",
+                budget.max_tokens,
+            )
+            return None
+        max_tokens = min(NARRATIVE_MAX_TOKENS, budget.max_tokens)
         try:
             # Two-stage stable sort: most recent first, then urgency rank.
             ranked = sorted(
@@ -965,7 +1110,10 @@ class Scheduler:
             for provider in providers:
                 try:
                     narrative = await self._llm_json_call(
-                        provider, PERSONALIZER_AGENT_PROMPT, "\n".join(goal_parts)
+                        provider,
+                        PERSONALIZER_AGENT_PROMPT,
+                        "\n".join(goal_parts),
+                        max_tokens=max_tokens,
                     )
                 except Exception:
                     logger.exception("Narrative call failed on provider '%s'", provider)
@@ -1014,7 +1162,13 @@ class Scheduler:
         affected.
         """
         by_url = {str(it.get("url")): it for it in items if it.get("url")}
-        api_key = os.environ.get("SEMANTICSCHOLAR_API_KEY", "").strip()
+        # Prefer the configured source key (same source as SourceRegistry's
+        # optional_key wiring); fall back to the raw env var for deployments
+        # that set it outside Config.
+        api_key = (
+            self._config.source_keys.get("semanticscholar", "").strip()
+            or os.environ.get("SEMANTICSCHOLAR_API_KEY", "").strip()
+        )
         headers = {"x-api-key": api_key} if api_key else {}
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:

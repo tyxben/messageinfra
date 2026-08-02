@@ -7,7 +7,8 @@ Uses arcana v0.2.0 native APIs:
 - Provider auto-downgrades response_format for DeepSeek/Ollama
 - Non-streaming for structured output (automatic)
 - context= for inter-agent context passing
-- runtime.budget_remaining_usd for mid-pipeline budget checks
+- per-request _RequestBudget for mid-pipeline budget checks (arcana 1.0
+  enforces a Budget per run(), so the long-lived Runtime is built without one)
 """
 
 from __future__ import annotations
@@ -97,29 +98,23 @@ def _fix_parse_error(raw: str, error: Exception):
         lines = [l for l in lines if not l.strip().startswith("```")]
         cleaned = "\n".join(lines).strip()
 
-    # Find JSON object
+    # Find JSON object. raw_decode understands strings/escapes natively —
+    # a naive brace counter truncates on '}' inside string values (e.g.
+    # "Use } token"), silently dropping the whole payload.
     start = cleaned.find("{")
     if start == -1:
         return None
-    depth = 0
-    end = start
-    for i, c in enumerate(cleaned[start:], start):
-        if c == "{":
-            depth += 1
-        elif c == "}":
-            depth -= 1
-            if depth == 0:
-                end = i
-                break
-    json_str = cleaned[start : end + 1]
-
-    # Remove trailing commas
-    json_str = re.sub(r",\s*([}\]])", r"\1", json_str)
-
+    candidate = cleaned[start:]
     try:
-        data = json.loads(json_str)
+        data, _ = json.JSONDecoder().raw_decode(candidate)
     except json.JSONDecodeError:
-        return None
+        # Common LLM slip: trailing commas before } or ] — strip and retry.
+        try:
+            data, _ = json.JSONDecoder().raw_decode(
+                re.sub(r",\s*([}\]])", r"\1", candidate)
+            )
+        except json.JSONDecodeError:
+            return None
 
     _normalize_enums(data)
     return data
@@ -274,6 +269,51 @@ def extract_security_alerts(
 # Pipeline
 # ---------------------------------------------------------------------------
 
+class _RequestBudget:
+    """LLM budget for a single process() request (or standalone LLM call).
+
+    arcana 1.0 enforces budgets per run(): every run() builds a fresh
+    BudgetTracker with the full cap, and the Runtime separately accumulates
+    lifetime spend.  Binding a Budget to the long-lived Runtime therefore
+    both let one request spend (runs × cap) and drained
+    ``runtime.budget_remaining_usd`` against *lifetime* spend — once the
+    lifetime total hit the cap, every later stage was skipped permanently.
+    Instead the Runtime is constructed without a budget and each request
+    gets one of these: every run receives a fresh arcana Budget capped at
+    what this request has left, and stage gates check only this request's
+    accumulated spend.
+    """
+
+    def __init__(self, max_cost_usd: float, max_tokens: int) -> None:
+        self._max_cost_usd = max_cost_usd
+        self._max_tokens = max_tokens
+        self.spent_usd = 0.0
+        self.spent_tokens = 0
+
+    @property
+    def remaining_usd(self) -> float:
+        return max(0.0, self._max_cost_usd - self.spent_usd)
+
+    @property
+    def remaining_tokens(self) -> int:
+        return max(0, self._max_tokens - self.spent_tokens)
+
+    def for_run(self) -> "arcana.Budget":
+        """Fresh per-run Budget capped at what this request has left."""
+        return arcana.Budget(
+            max_cost_usd=self.remaining_usd,
+            max_tokens=self.remaining_tokens,
+        )
+
+    def record(self, cost_usd: Any = None, tokens: Any = None) -> None:
+        """Accumulate actual spend from a run/batch result (ignores non-numeric
+        mock attributes)."""
+        if isinstance(cost_usd, (int, float)):
+            self.spent_usd += cost_usd
+        if isinstance(tokens, int):
+            self.spent_tokens += tokens
+
+
 class Pipeline:
     """Information processing pipeline using arcana agent team."""
 
@@ -296,13 +336,12 @@ class Pipeline:
     @property
     def runtime(self) -> arcana.Runtime:
         if self._runtime is None:
+            # No budget= here: arcana applies a Runtime-bound Budget per
+            # run() and tracks remaining against lifetime spend.  Budgets
+            # are per-request instead — see _RequestBudget.
             self._runtime = arcana.Runtime(
                 providers=self.config.build_providers(),
                 tools=build_tools(),
-                budget=arcana.Budget(
-                    max_cost_usd=self.config.budget.max_cost_usd,
-                    max_tokens=self.config.budget.max_tokens,
-                ),
                 config=arcana.RuntimeConfig(
                     default_provider=self.config.provider.name,
                     default_model=self.config.provider.model or None,
@@ -327,6 +366,9 @@ class Pipeline:
 
         items = list(request.items)
         original_count = len(items)
+
+        # Fresh budget for this request — never bound to the shared Runtime.
+        budget = self._new_request_budget()
 
         # Pre-filter: dedup + keyword relevance (free, before LLM truncation)
         deduped_count = 0
@@ -365,7 +407,7 @@ class Pipeline:
 
         # Stage 1: Filter
         filter_results = await self._await_stage(
-            self._filter(items, request.filter_threshold), deadline, "filter",
+            self._filter(items, request.filter_threshold, budget=budget), deadline, "filter",
         )
         if filter_results is None:
             # Filter stage blew the time budget — pass everything through,
@@ -386,19 +428,20 @@ class Pipeline:
 
         # Stage 2: ALL remaining agents in parallel
         # Classify, Summarize, Credibility, Integrate are independent — run them all at once
-        if passed_items and self._has_budget() and self._time_remaining(deadline) > 0:
+        if passed_items and self._has_budget(budget) and self._time_remaining(deadline) > 0:
             passed_only = [item for _, item in passed_items]
             filter_ctx = self._build_filter_context(filter_results, items)
 
             parallel_tasks: dict[str, Any] = {
-                "classify": self._classify(passed_only, context=filter_ctx),
+                "classify": self._classify(passed_only, context=filter_ctx, budget=budget),
             }
             if not request.skip_analysis:
-                parallel_tasks["analyze"] = self._analyze(passed_only, context=filter_ctx)
+                parallel_tasks["analyze"] = self._analyze(passed_only, context=filter_ctx, budget=budget)
             if not request.skip_integration:
                 parallel_tasks["integrate"] = self._integrate(
                     passed_only,
                     item_ids=[processed[idx].id for idx, _ in passed_items],
+                    budget=budget,
                 )
 
             task_names = list(parallel_tasks.keys())
@@ -430,13 +473,14 @@ class Pipeline:
             passed_items
             and not request.skip_personalization
             and self.profile is not None
-            and self._has_budget()
+            and self._has_budget(budget)
             and self._time_remaining(deadline) > 0
         ):
             personalized = await self._await_stage(
                 self._personalize(
                     [processed[idx] for idx, _ in passed_items],
                     feedback_examples=feedback_examples,
+                    budget=budget,
                 ),
                 deadline, "personalize",
             )
@@ -472,14 +516,33 @@ class Pipeline:
             ),
         )
 
-    def _has_budget(self) -> bool:
-        remaining = self.runtime.budget_remaining_usd
-        if remaining is None:
-            return True
+    def _new_request_budget(self) -> _RequestBudget:
+        return _RequestBudget(
+            max_cost_usd=self.config.budget.max_cost_usd,
+            max_tokens=self.config.budget.max_tokens,
+        )
+
+    def _has_budget(self, budget: _RequestBudget) -> bool:
+        remaining = budget.remaining_usd
         if remaining <= 0:
             logger.warning("Budget exhausted ($%.4f remaining), skipping stage", remaining)
             return False
         return True
+
+    async def _run(self, budget: _RequestBudget, goal: str, **kwargs):
+        """Single runtime.run capped by (and billed to) the request budget."""
+        result = await self.runtime.run(goal, budget=budget.for_run(), **kwargs)
+        budget.record(getattr(result, "cost_usd", None), getattr(result, "tokens_used", None))
+        return result
+
+    async def _run_batch(self, budget: _RequestBudget, tasks: list[dict], **kwargs):
+        """runtime.run_batch where every task carries the request budget."""
+        per_run = budget.for_run()
+        for task in tasks:
+            task.setdefault("budget", per_run)
+        batch = await self.runtime.run_batch(tasks, **kwargs)
+        budget.record(getattr(batch, "total_cost_usd", None), getattr(batch, "total_tokens", None))
+        return batch
 
     @staticmethod
     def _time_remaining(deadline: float) -> float:
@@ -554,7 +617,9 @@ class Pipeline:
     # Agent methods — all use run_batch for concurrent small requests
     # ------------------------------------------------------------------
 
-    async def _filter(self, items: list[InfoItem], threshold: float) -> list[FilterResult]:
+    async def _filter(
+        self, items: list[InfoItem], threshold: float, *, budget: _RequestBudget
+    ) -> list[FilterResult]:
         chunks = self._chunk_items(items)
         tasks = []
         for chunk_idx, chunk in enumerate(chunks):
@@ -571,7 +636,7 @@ class Pipeline:
                 "on_parse_error": _fix_parse_error,
             })
 
-        batch_result = await self.runtime.run_batch(tasks, concurrency=self.config.max_llm_concurrency)
+        batch_result = await self._run_batch(budget, tasks, concurrency=self.config.max_llm_concurrency)
 
         # Merge results from all chunks
         all_results: list[FilterResult] = []
@@ -596,7 +661,9 @@ class Pipeline:
                 )
         return all_results
 
-    async def _classify(self, items: list[InfoItem], context: str = "") -> list[Classification]:
+    async def _classify(
+        self, items: list[InfoItem], context: str = "", *, budget: _RequestBudget
+    ) -> list[Classification]:
         chunks = self._chunk_items(items)
         tasks = []
         for chunk in chunks:
@@ -609,7 +676,7 @@ class Pipeline:
                 "on_parse_error": _fix_parse_error,
             })
 
-        batch_result = await self.runtime.run_batch(tasks, concurrency=self.config.max_llm_concurrency)
+        batch_result = await self._run_batch(budget, tasks, concurrency=self.config.max_llm_concurrency)
 
         all_results: list[Classification] = []
         for chunk, run_result in zip(chunks, batch_result.results):
@@ -628,7 +695,9 @@ class Pipeline:
                 all_results.extend(Classification() for _ in chunk)
         return all_results
 
-    async def _analyze(self, items: list[InfoItem], context: str = "") -> list[Analysis]:
+    async def _analyze(
+        self, items: list[InfoItem], context: str = "", *, budget: _RequestBudget
+    ) -> list[Analysis]:
         """Run summarizer + credibility as batched tasks, all concurrent."""
         chunks = self._chunk_items(items)
         tasks = []
@@ -657,7 +726,7 @@ class Pipeline:
             })
 
         # All summarize + credibility tasks run concurrently (with rate limit)
-        batch_result = await self.runtime.run_batch(tasks, concurrency=self.config.max_llm_concurrency)
+        batch_result = await self._run_batch(budget, tasks, concurrency=self.config.max_llm_concurrency)
 
         # Merge: pair up summarize + credibility results per chunk
         all_analyses: list[Analysis] = []
@@ -697,6 +766,8 @@ class Pipeline:
         self,
         items: list[InfoItem],
         item_ids: list[str],
+        *,
+        budget: _RequestBudget,
     ) -> list[IntegrationResult]:
         """Integration needs full item list for clustering — no batching, single call.
 
@@ -707,8 +778,8 @@ class Pipeline:
         items_text = self._enrich_items_text(items)
         goal = f"Integrate the following {len(items)} information items.\n\n{items_text}"
         try:
-            result = await self.runtime.run(
-                goal, system=INTEGRATOR_AGENT_PROMPT,
+            result = await self._run(
+                budget, goal, system=INTEGRATOR_AGENT_PROMPT,
                 response_format=IntegrateOutput, on_parse_error=_fix_parse_error,
             )
             if not result.success or result.parsed is None:
@@ -761,6 +832,8 @@ class Pipeline:
         self,
         items: list[ProcessedItem],
         feedback_examples: list[dict] | None = None,
+        *,
+        budget: _RequestBudget,
     ) -> tuple[list[PersonalizationResult], BriefingOverview | None]:
         """Personalization stage — batched calls for reliability."""
         profile_text = profile_to_prompt(self.profile)
@@ -789,7 +862,7 @@ class Pipeline:
             })
 
         try:
-            batch_result = await self.runtime.run_batch(tasks, concurrency=self.config.max_llm_concurrency)
+            batch_result = await self._run_batch(budget, tasks, concurrency=self.config.max_llm_concurrency)
 
             all_personalizations: list[PersonalizationResult] = []
             collected_briefings: list[BriefingOverview] = []
@@ -819,7 +892,7 @@ class Pipeline:
                     all_personalizations.extend(PersonalizationResult() for _ in chunk)
 
             # Merge collected briefings
-            briefing = await self._merge_briefings(collected_briefings)
+            briefing = await self._merge_briefings(collected_briefings, budget=budget)
 
             return all_personalizations, briefing
         except Exception:
@@ -840,7 +913,7 @@ class Pipeline:
     )
 
     async def _merge_briefings(
-        self, briefings: list[BriefingOverview]
+        self, briefings: list[BriefingOverview], *, budget: _RequestBudget
     ) -> BriefingOverview | None:
         """Merge multiple chunk briefings into a single unified briefing."""
         if not briefings:
@@ -855,7 +928,8 @@ class Pipeline:
         goal = "请合并以下分批简报为一份统一简报：\n\n" + "\n\n".join(parts)
 
         try:
-            merge_result = await self.runtime.run(
+            merge_result = await self._run(
+                budget,
                 goal,
                 system=self._BRIEFING_MERGE_PROMPT,
                 response_format=BriefingOverview,
@@ -917,7 +991,8 @@ class Pipeline:
         content plus the user's profile interests for personalization.  Raises
         RuntimeError when the budget is exhausted or the run fails.
         """
-        if not self._has_budget():
+        budget = self._new_request_budget()
+        if not self._has_budget(budget):
             raise RuntimeError("LLM budget exhausted")
 
         clean = _preprocess_content(content)[: self.DEEP_ANALYSIS_CONTENT_LIMIT]
@@ -935,7 +1010,7 @@ class Pipeline:
         goal_parts.append(f"\n## 条目原文\n{clean or '(原文为空，请基于标题与已知背景分析，并明确标注原文缺失)'}")
         goal = "\n".join(goal_parts)
 
-        result = await self.runtime.run(goal, system=DEEP_ANALYSIS_PROMPT)
+        result = await self._run(budget, goal, system=DEEP_ANALYSIS_PROMPT)
         output = getattr(result, "output", None)
         # Reasoning models (e.g. MiniMax-M3) may leak inline <think> blocks
         # into plain-text output — strip them before surfacing to users.
@@ -954,7 +1029,8 @@ class Pipeline:
         ``web3.build_web3_overview``.  One plain-text LLM call; raises
         RuntimeError on budget exhaustion or agent failure.
         """
-        if not self._has_budget():
+        budget = self._new_request_budget()
+        if not self._has_budget(budget):
             raise RuntimeError("LLM budget exhausted")
 
         label_map = {"vuln": "安全漏洞", "chain": "公链", "wallet": "钱包", "tech": "新技术"}
@@ -978,7 +1054,7 @@ class Pipeline:
             "请基于以下近期 web3 信息条目生成「本期 Web3 总结」。\n\n"
             f"{items_text}"
         )
-        result = await self.runtime.run(goal, system=WEB3_SUMMARY_PROMPT)
+        result = await self._run(budget, goal, system=WEB3_SUMMARY_PROMPT)
         output = getattr(result, "output", None)
         text = re.sub(r"<think>.*?</think>", "", str(output or ""), flags=re.S).strip()
         if not result.success or not text:

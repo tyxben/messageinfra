@@ -334,6 +334,7 @@ details[open] .profile-summary::before{transform:rotate(90deg)}
       <div class="daily-header">
         <h3>今日早报 <span id="daily-date" class="daily-date"></span></h3>
         <span class="daily-meta" id="daily-meta"></span>
+        <span id="daily-narrative-source" style="display:none;font-size:12px;color:#b45309;background:#fef3c7;border-radius:4px;padding:1px 6px;margin-left:6px">内容为最近一次简报，非今日新生成</span>
       </div>
       <div id="daily-summary" class="daily-summary"></div>
       <div class="daily-grid">
@@ -482,6 +483,7 @@ function fetchJSON(u){var opts={};if(apiKey)opts.headers={'Authorization':'Beare
 function postJSON(u,body){var headers={'Content-Type':'application/json'};if(apiKey)headers['Authorization']='Bearer '+apiKey;return fetch(u,{method:'POST',headers:headers,body:JSON.stringify(body||{})}).then(function(r){if(r.status===401){var k=prompt('请输入 API Key:');if(k){apiKey=k;sessionStorage.setItem('messageinfra_key',k);return postJSON(u,body)}throw new Error('401')}if(!r.ok)throw new Error(r.status);return r.json()})}
 function timeAgo(iso){if(!iso)return '';var d=(Date.now()-new Date(iso).getTime())/1000;if(d<60)return'刚刚';if(d<3600)return Math.floor(d/60)+' 分钟前';if(d<86400)return Math.floor(d/3600)+' 小时前';return Math.floor(d/86400)+' 天前'}
 function esc(s){var d=document.createElement('div');d.textContent=s;return d.innerHTML.replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
+function sanitizeUrl(u){return (typeof u==='string'&&/^https?:\/\//i.test(u)&&!/[\s"'<>]/.test(u))?u:''}
 function showError(m){var e=q('error-banner');e.textContent=m;e.style.display='block'}
 function hideError(){q('error-banner').style.display='none'}
 
@@ -1003,7 +1005,7 @@ function renderEmerging(tr){var sec=q('emerging-section'),grid=q('emerging-grid'
 }
 
 /* ---- Briefing ---- */
-function renderBriefing(data){var sec=q('briefing-section');if(!data||!data.available||!data.executive_summary){sec.style.display='none';return}sec.style.display='block';q('briefing-summary').textContent=data.executive_summary;var alerts=data.security_alerts||[];var alertsBox=q('briefing-alerts');if(alerts.length){alertsBox.style.display='block';alertsBox.innerHTML='<div style="font-size:13px;font-weight:600;color:#dc2626;margin-bottom:8px">🚨 安全预警（高紧急但未经证实，请快速判断）</div>'+alerts.map(function(a){var flags=(a.red_flags||[]).map(function(f){return'<span style="display:inline-block;background:#fef2f2;color:#dc2626;border-radius:4px;padding:1px 6px;margin:2px 4px 2px 0;font-size:11px">'+esc(f)+'</span>'}).join('');var title=a.url?'<a href="'+esc(a.url)+'" target="_blank" rel="noopener" style="color:inherit">'+esc(a.title||a.url)+'</a>':esc(a.title||'');return'<div style="border-left:3px solid #dc2626;background:rgba(220,38,38,.05);border-radius:4px;padding:8px 10px;margin-bottom:8px;font-size:13px"><div style="font-weight:600">'+title+'</div><div style="color:var(--muted);font-size:12px;margin:2px 0">来源: '+esc(a.source||'?')+' | 可信度: <span style="color:#dc2626;font-weight:600">'+Math.round((a.credibility_score||0)*100)+'%</span> ('+esc(a.credibility_level||'unknown')+')</div>'+(a.summary?'<div style="color:var(--muted-strong)">'+esc(a.summary)+'</div>':'')+(flags?'<div>'+flags+'</div>':'')+'</div>'}).join('')}else{alertsBox.style.display='none';alertsBox.innerHTML=''}var trends=data.key_trends||[];q('briefing-trends').innerHTML=trends.map(function(t){return'<li style="margin-bottom:4px">• '+esc(t)+'</li>'}).join('');var actions=data.action_items||[];q('briefing-actions').innerHTML=actions.map(function(a){return'<li style="margin-bottom:4px">• '+esc(a)+'</li>'}).join('');if(data.generated_at)q('briefing-meta').textContent='生成时间: '+timeAgo(data.generated_at)+' | 基于 '+(data.items_count||0)+' 条信息'}
+function renderBriefing(data){var sec=q('briefing-section');if(!data||!data.available||!data.executive_summary){sec.style.display='none';return}sec.style.display='block';q('briefing-summary').textContent=data.executive_summary;var alerts=data.security_alerts||[];var alertsBox=q('briefing-alerts');if(alerts.length){alertsBox.style.display='block';alertsBox.innerHTML='<div style="font-size:13px;font-weight:600;color:#dc2626;margin-bottom:8px">🚨 安全预警（高紧急但未经证实，请快速判断）</div>'+alerts.map(function(a){var flags=(a.red_flags||[]).map(function(f){return'<span style="display:inline-block;background:#fef2f2;color:#dc2626;border-radius:4px;padding:1px 6px;margin:2px 4px 2px 0;font-size:11px">'+esc(f)+'</span>'}).join('');var au=sanitizeUrl(a.url);var title=au?'<a href="'+esc(au)+'" target="_blank" rel="noopener" style="color:inherit">'+esc(a.title||a.url)+'</a>':esc(a.title||'');return'<div style="border-left:3px solid #dc2626;background:rgba(220,38,38,.05);border-radius:4px;padding:8px 10px;margin-bottom:8px;font-size:13px"><div style="font-weight:600">'+title+'</div><div style="color:var(--muted);font-size:12px;margin:2px 0">来源: '+esc(a.source||'?')+' | 可信度: <span style="color:#dc2626;font-weight:600">'+Math.round((a.credibility_score||0)*100)+'%</span> ('+esc(a.credibility_level||'unknown')+')</div>'+(a.summary?'<div style="color:var(--muted-strong)">'+esc(a.summary)+'</div>':'')+(flags?'<div>'+flags+'</div>':'')+'</div>'}).join('')}else{alertsBox.style.display='none';alertsBox.innerHTML=''}var trends=data.key_trends||[];q('briefing-trends').innerHTML=trends.map(function(t){return'<li style="margin-bottom:4px">• '+esc(t)+'</li>'}).join('');var actions=data.action_items||[];q('briefing-actions').innerHTML=actions.map(function(a){return'<li style="margin-bottom:4px">• '+esc(a)+'</li>'}).join('');if(data.generated_at)q('briefing-meta').textContent='生成时间: '+timeAgo(data.generated_at)+' | 基于 '+(data.items_count||0)+' 条信息'}
 
 /* ---- Scheduler bar ---- */
 function renderScheduler(d) {
@@ -1038,14 +1040,15 @@ function renderDailyDigest(d) {
   sec.style.display = 'block';
   q('daily-date').textContent = d.date || '';
   q('daily-meta').textContent = '基于 ' + (d.items_count || 0) + ' 条 · ' + (d.generated_at ? timeAgo(d.generated_at) : '');
+  q('daily-narrative-source').style.display = d.narrative_source === 'briefing_copy' ? '' : 'none';
   q('daily-summary').textContent = d.executive_summary || '';
   var mustread = d.must_read || [];
   q('daily-mustread-count').textContent = mustread.length;
   q('daily-mustread').innerHTML = mustread.slice(0,5).map(function(m){
-    var url = m.url && /^https?:\/\//i.test(m.url) ? m.url : '';
+    var url = sanitizeUrl(m.url);
     var title = url ? '<a href="'+esc(url)+'" target="_blank" rel="noopener noreferrer">'+esc(m.title||'')+'</a>' : esc(m.title||'');
     var papers = (m.related_papers||[]).map(function(p){
-      var pu = (p.url&&/^https?:\/\//i.test(p.url)&&!/[\s"'<>]/.test(p.url)) ? p.url : '';
+      var pu = sanitizeUrl(p.url);
       var pttl = esc(p.title||'链接') + (p.year ? ' ('+esc(String(p.year))+')' : '');
       return pu ? '<a href="'+esc(pu)+'" target="_blank" rel="noopener noreferrer">'+pttl+'</a>' : pttl;
     }).filter(Boolean).join('、');
@@ -1055,7 +1058,7 @@ function renderDailyDigest(d) {
   var insights = d.topic_insights || [];
   q('daily-insights').innerHTML = insights.slice(0,4).map(function(t){
     var rel = (t.related||[]).map(function(r){
-      var u = (r.url&&/^https?:\/\//i.test(r.url)&&!/[\s"'<>]/.test(r.url)) ? r.url : '';
+      var u = sanitizeUrl(r.url);
       var ttl = esc(r.title||r.source||'链接');
       return u ? '<a href="'+esc(u)+'" target="_blank" rel="noopener noreferrer">'+ttl+'</a>' : '';
     }).filter(Boolean).join('、');
@@ -1083,7 +1086,7 @@ function itemCardHTML(item){
   var uc=item.urgency==='high'?'badge-high':item.urgency==='medium'?'badge-medium':'badge-low';
   var ul=item.urgency==='high'?'高':item.urgency==='medium'?'中':'低';
   var t=esc(item.title||'无标题'),topics=(item.topics||[]).slice(0,4);
-  var safeUrl=(item.url&&/^https?:\/\//i.test(item.url)&&!/[\s"'<>]/.test(item.url))?item.url:'';
+  var safeUrl=sanitizeUrl(item.url);
   var th=safeUrl?'<a href="'+esc(safeUrl)+'" target="_blank" rel="noopener noreferrer">'+t+'</a>':t;
   var scoreTag='';
   var fs=item.filter_score||0;
@@ -1527,7 +1530,7 @@ function renderDetail(d){
   var parts=[];
   // Title (linked if safe)
   var t=esc(d.title||'无标题');
-  var safeUrl=(d.url&&/^https?:\/\//i.test(d.url)&&!/[\s"'<>]/.test(d.url))?d.url:'';
+  var safeUrl=sanitizeUrl(d.url);
   var titleHtml=safeUrl?'<a href="'+esc(safeUrl)+'" target="_blank" rel="noopener noreferrer">'+t+' &nearr;</a>':t;
   parts.push('<div class="modal-title" id="modal-title-text">'+titleHtml+'</div>');
   // Sub: source + time
@@ -1586,7 +1589,14 @@ function renderDetail(d){
   var entities=Array.isArray(d.entities)?d.entities:[];
   if(entities.length){
     parts.push('<div class="modal-section"><div class="modal-section-label">实体</div><div class="modal-chips">'+
-      entities.map(function(en){return '<span class="modal-chip entity">'+esc(String(en))+'</span>';}).join('')+'</div></div>');
+      entities.map(function(en){
+        if(en&&typeof en==='object'){
+          var label=esc(en.text||'');
+          if(en.entity_type)label+=' <span style="opacity:.6;font-size:11px">· '+esc(en.entity_type)+'</span>';
+          return '<span class="modal-chip entity">'+label+'</span>';
+        }
+        return '<span class="modal-chip entity">'+esc(String(en))+'</span>';
+      }).join('')+'</div></div>');
   }
   // Labeled small rows
   var rows='';

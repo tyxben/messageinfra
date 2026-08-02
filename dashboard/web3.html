@@ -211,6 +211,7 @@ var FETCH_STAGE_TEXT = {fetch:'抓取信息源…', process:'流水线处理中�
 
 function q(id){return document.getElementById(id)}
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+function sanitizeUrl(u){return (typeof u==='string'&&/^https?:\/\//i.test(u)&&!/[\s"'<>]/.test(u))?u:''}
 function timeAgo(iso){
   if(!iso) return '';
   var t = new Date(iso); if(isNaN(t)) return '';
@@ -253,18 +254,20 @@ function showSkeletons(){['list-vuln','list-chain','list-wallet','list-tech'].fo
 
 function metaHtml(it){
   var parts = [];
-  parts.push('<span class="src-badge">来源: '+(it.url?'<a href="'+esc(it.url)+'" target="_blank" rel="noopener">'+esc(it.source||'?')+'</a>':esc(it.source||'?'))+'</span>');
+  var safeUrl = sanitizeUrl(it.url);
+  parts.push('<span class="src-badge">来源: '+(safeUrl?'<a href="'+esc(safeUrl)+'" target="_blank" rel="noopener">'+esc(it.source||'?')+'</a>':esc(it.source||'?'))+'</span>');
   var cred = typeof it.credibility_score==='number' ? it.credibility_score : 0.5;
   parts.push('<span>可信度 <span class="cred '+credClass(cred)+'">'+Math.round(cred*100)+'%</span></span>');
   parts.push('<span class="urg '+esc(it.urgency||'low')+'">'+esc(it.urgency||'low')+'</span>');
   if(it.processed_at) parts.push('<span>'+timeAgo(it.processed_at)+'</span>');
-  if(it.url) parts.push('<a class="ext" href="'+esc(it.url)+'" target="_blank" rel="noopener" onclick="event.stopPropagation()">原文 ↗</a>');
+  if(safeUrl) parts.push('<a class="ext" href="'+esc(safeUrl)+'" target="_blank" rel="noopener" onclick="event.stopPropagation()">原文 ↗</a>');
   return parts.join('');
 }
 
 function cardHtml(it, cat){
-  var title = it.url
-    ? '<a href="'+esc(it.url)+'" target="_blank" rel="noopener" onclick="event.stopPropagation()">'+esc(it.title||it.url)+'</a>'
+  var safeUrl = sanitizeUrl(it.url);
+  var title = safeUrl
+    ? '<a href="'+esc(safeUrl)+'" target="_blank" rel="noopener" onclick="event.stopPropagation()">'+esc(it.title||it.url)+'</a>'
     : esc(it.title||'');
   var summary = it.summary ? '<div class="summary">'+esc(it.summary)+'</div>' : '';
   return '<div class="card '+cat+'" data-id="'+esc(it.id||'')+'">'
@@ -380,7 +383,8 @@ function openDetail(id){
       if(typeof d.credibility_score==='number') meta.push('可信度: '+Math.round(d.credibility_score*100)+'%');
       if(d.urgency) meta.push('紧急度: '+esc(d.urgency));
       if(d.processed_at) meta.push(timeAgo(d.processed_at));
-      if(d.url) meta.push('<a class="ext" href="'+esc(d.url)+'" target="_blank" rel="noopener">原文 ↗</a>');
+      var detailUrl = sanitizeUrl(d.url);
+      if(detailUrl) meta.push('<a class="ext" href="'+esc(detailUrl)+'" target="_blank" rel="noopener">原文 ↗</a>');
       q('modal-meta').innerHTML = meta.map(function(m){return '<span>'+m+'</span>'}).join('');
       q('modal-body').innerHTML = '<div style="white-space:pre-wrap;word-break:break-word">'+esc(d.summary || d.content || '(无详细内容)')+'</div>'
         + '<div style="margin-top:16px;border-top:1px solid var(--border);padding-top:14px">'

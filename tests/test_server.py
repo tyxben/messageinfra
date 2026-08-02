@@ -1377,7 +1377,7 @@ class TestDailyDigestRefreshEndpoint:
 
         mock_scheduler = MagicMock()
         mock_scheduler.is_running = True
-        mock_scheduler._generate_daily_summary = AsyncMock(return_value=dict(payload))
+        mock_scheduler.generate_daily_summary_singleflight = AsyncMock(return_value=dict(payload))
         srv._scheduler = mock_scheduler
 
         mock_storage = AsyncMock()
@@ -1390,7 +1390,7 @@ class TestDailyDigestRefreshEndpoint:
         assert data["executive_summary"] == "重新生成的早报"
         assert data["items_count"] == 5
 
-        mock_scheduler._generate_daily_summary.assert_awaited_once()
+        mock_scheduler.generate_daily_summary_singleflight.assert_awaited_once()
         mock_storage.memory_set.assert_awaited_once()
         key, value = mock_storage.memory_set.await_args.args
         assert key == f"daily_digest_{today}"
@@ -1407,7 +1407,7 @@ class TestDailyDigestRefreshEndpoint:
 
         resp = await client.post("/api/v1/daily-digest/refresh")
         assert resp.status_code == 503
-        mock_scheduler._generate_daily_summary.assert_not_called()
+        mock_scheduler.generate_daily_summary_singleflight.assert_not_called()
 
     async def test_refresh_auth_respected(self, client, monkeypatch):
         """When a server key is configured, refresh requires the bearer token."""
@@ -1415,7 +1415,7 @@ class TestDailyDigestRefreshEndpoint:
 
         mock_scheduler = MagicMock()
         mock_scheduler.is_running = True
-        mock_scheduler._generate_daily_summary = AsyncMock(return_value={})
+        mock_scheduler.generate_daily_summary_singleflight = AsyncMock(return_value={})
         srv._scheduler = mock_scheduler
         srv._storage = AsyncMock()
 
@@ -1423,14 +1423,168 @@ class TestDailyDigestRefreshEndpoint:
 
         unauth = await client.post("/api/v1/daily-digest/refresh")
         assert unauth.status_code == 401
-        mock_scheduler._generate_daily_summary.assert_not_called()
+        mock_scheduler.generate_daily_summary_singleflight.assert_not_called()
 
         authed = await client.post(
             "/api/v1/daily-digest/refresh",
             headers={"Authorization": "Bearer secret-key"},
         )
         assert authed.status_code == 200
-        mock_scheduler._generate_daily_summary.assert_awaited_once()
+        mock_scheduler.generate_daily_summary_singleflight.assert_awaited_once()
+
+    async def test_refresh_singleflight_concurrent_requests(self, client):
+        """Two concurrent refreshes: one generates (200), the other gets 202.
+
+        Emulates the scheduler's single-flight lock: the first call blocks
+        until released, the second observes the held lock and returns None,
+        which the endpoint maps to HTTP 202 + a "generating" payload — so a
+        second paid LLM call is never triggered.
+        """
+        import messageinfra.server as srv
+
+        payload = {
+            "date": "2026-05-29",
+            "generated_at": "2026-05-29T01:00:00+00:00",
+            "items_count": 5,
+            "executive_summary": "并发生成的早报",
+            "must_read": [],
+            "is_daily": True,
+        }
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def fake_singleflight():
+            if entered.is_set():
+                return None  # lock already held -> generation in progress
+            entered.set()
+            await release.wait()
+            return dict(payload)
+
+        mock_scheduler = MagicMock()
+        mock_scheduler.is_running = True
+        mock_scheduler.generate_daily_summary_singleflight = AsyncMock(
+            side_effect=fake_singleflight
+        )
+        srv._scheduler = mock_scheduler
+        srv._storage = AsyncMock()
+
+        task1 = asyncio.create_task(client.post("/api/v1/daily-digest/refresh"))
+        await entered.wait()
+        task2 = asyncio.create_task(client.post("/api/v1/daily-digest/refresh"))
+        await asyncio.sleep(0)
+        release.set()
+        resp1, resp2 = await asyncio.gather(task1, task2)
+
+        assert sorted([resp1.status_code, resp2.status_code]) == [200, 202]
+        resp202 = resp1 if resp1.status_code == 202 else resp2
+        body = resp202.json()
+        assert body["available"] is False
+        assert body["status"] == "generating"
+        # Only one generation was actually performed.
+        assert mock_scheduler.generate_daily_summary_singleflight.await_count == 2
+        srv._storage.memory_set.assert_awaited_once()
+
+    async def test_refresh_202_payload_when_already_generating(self, client):
+        """Single-flight returning None maps to 202, not a 500 error."""
+        import messageinfra.server as srv
+
+        mock_scheduler = MagicMock()
+        mock_scheduler.is_running = True
+        mock_scheduler.generate_daily_summary_singleflight = AsyncMock(return_value=None)
+        srv._scheduler = mock_scheduler
+        srv._storage = AsyncMock()
+
+        resp = await client.post("/api/v1/daily-digest/refresh")
+        assert resp.status_code == 202
+        body = resp.json()
+        assert body["available"] is False
+        assert body["status"] == "generating"
+        srv._storage.memory_set.assert_not_called()
+
+    async def test_daily_digest_endpoints_use_beijing_date_key(self, client, monkeypatch):
+        """GET and refresh resolve the same Beijing-time digest key.
+
+        Freezes the date helper to the case that broke before: host-local
+        (UTC) date and Beijing date differ, so the read/write key must come
+        from the shared Beijing-time helper on both endpoints.
+        """
+        import messageinfra.server as srv
+
+        monkeypatch.setattr(srv, "daily_digest_date", lambda *a, **k: "2026-05-29")
+
+        mock_storage = AsyncMock()
+        mock_storage.memory_get = AsyncMock(return_value=None)
+        srv._storage = mock_storage
+
+        resp = await client.get("/api/v1/daily-digest")
+        assert resp.status_code == 200
+        assert resp.json()["date"] == "2026-05-29"
+        mock_storage.memory_get.assert_awaited_with("daily_digest_2026-05-29")
+
+        payload = {"date": "2026-05-29", "items_count": 1, "is_daily": True}
+        mock_scheduler = MagicMock()
+        mock_scheduler.is_running = True
+        mock_scheduler.generate_daily_summary_singleflight = AsyncMock(
+            return_value=dict(payload)
+        )
+        srv._scheduler = mock_scheduler
+
+        resp = await client.post("/api/v1/daily-digest/refresh")
+        assert resp.status_code == 200
+        key, _value = mock_storage.memory_set.await_args.args
+        assert key == "daily_digest_2026-05-29"
+
+
+def test_daily_digest_date_uses_beijing_timezone():
+    """The digest date key follows Beijing time, not host-local (UTC) time."""
+    import messageinfra.server as srv
+
+    # 2026-05-28 16:30 UTC == 2026-05-29 00:30 Beijing -> next day's key
+    assert srv.daily_digest_date(datetime(2026, 5, 28, 16, 30, tzinfo=timezone.utc)) == "2026-05-29"
+    # 2026-05-28 15:30 UTC == 2026-05-28 23:30 Beijing -> same day's key
+    assert srv.daily_digest_date(datetime(2026, 5, 28, 15, 30, tzinfo=timezone.utc)) == "2026-05-28"
+
+
+class TestStaticHtmlUrlSanitization:
+    """Served pages must route every dynamic href through sanitizeUrl."""
+
+    async def test_dashboard_html_sanitizes_dynamic_hrefs(self, client):
+        import re
+
+        resp = await client.get("/dashboard")
+        assert resp.status_code == 200
+        html = resp.text
+        assert "function sanitizeUrl" in html
+        # No raw item field should be interpolated straight into an href;
+        # only http(s)-allowlisted output of sanitizeUrl may be.
+        assert not re.search(r"href=\"'\+\s*esc\(\s*\w+\.url", html)
+        assert 'href="javascript:' not in html
+
+    async def test_web3_html_sanitizes_dynamic_hrefs(self, client):
+        import re
+
+        resp = await client.get("/web3")
+        assert resp.status_code == 200
+        html = resp.text
+        assert "function sanitizeUrl" in html
+        assert not re.search(r"href=\"'\+\s*esc\(\s*\w+\.url", html)
+        assert 'href="javascript:' not in html
+
+    async def test_dashboard_mirrors_are_in_sync(self):
+        """dashboard/ mirrors must stay byte-identical to src static files."""
+        import filecmp
+
+        root = Path(__file__).resolve().parent.parent
+        assert filecmp.cmp(
+            root / "src/messageinfra/static/index.html",
+            root / "dashboard/index.html",
+            shallow=False,
+        )
+        assert filecmp.cmp(
+            root / "src/messageinfra/static/web3.html",
+            root / "dashboard/web3.html",
+            shallow=False,
+        )
 
 
 class TestSearchEndpoint:

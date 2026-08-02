@@ -52,10 +52,6 @@ class TrendAnalyzer:
             self._runtime = arcana.Runtime(
                 providers=self.config.build_providers(),
                 tools=build_tools(),
-                budget=arcana.Budget(
-                    max_cost_usd=self.config.budget.max_cost_usd,
-                    max_tokens=self.config.budget.max_tokens,
-                ),
                 config=arcana.RuntimeConfig(
                     default_provider=self.config.provider.name,
                     default_model=self.config.provider.model or None,
@@ -278,10 +274,17 @@ class TrendAnalyzer:
         )
 
         try:
+            # Fresh budget per call — a budget bound to the long-lived
+            # runtime accumulates across calls and never recovers, which
+            # would permanently disable predictions after the cap is hit.
             result = await self.runtime.run(
                 goal=goal,
                 system=TREND_PREDICTOR_PROMPT,
                 response_format=Prediction,
+                budget=arcana.Budget(
+                    max_cost_usd=self.config.budget.max_cost_usd,
+                    max_tokens=self.config.budget.max_tokens,
+                ),
             )
 
             if result.success and result.parsed is not None:

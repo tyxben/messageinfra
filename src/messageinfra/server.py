@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse as StarletteJSONResponse
 
-from .scheduler import Scheduler
+from .scheduler import BEIJING_TIMEZONE, Scheduler, daily_digest_date
 
 from .config import Config
 from .models import FeedbackRequest, ProcessRequest, ProcessResponse, TrendReport
@@ -598,10 +598,10 @@ async def get_sources() -> dict:
 
 @app.get("/api/v1/daily-digest", dependencies=[Depends(_check_auth)])
 async def get_daily_digest(date: str | None = None) -> dict:
-    """Get the daily digest for a specific date (default: today, local time)."""
+    """Get the daily digest for a specific date (default: today, Beijing time)."""
     storage = get_storage()
     if not date:
-        date = datetime.now().strftime("%Y-%m-%d")
+        date = daily_digest_date()
     raw = await storage.memory_get(f"daily_digest_{date}")
     if not raw:
         return {"available": False, "date": date, "message": "今日简报尚未生成"}
@@ -615,25 +615,39 @@ async def get_daily_digest(date: str | None = None) -> dict:
 
 
 @app.post("/api/v1/daily-digest/refresh", dependencies=[Depends(_check_auth)])
-async def refresh_daily_digest() -> dict:
+async def refresh_daily_digest(request: Request):
     """Regenerate today's daily digest on demand and return the new payload.
 
-    Runs the same ``_generate_daily_summary`` used by the scheduler's daily
-    job (fresh LLM narrative over the 24h window, falling back to the latest
-    briefing), persists it under ``daily_digest_{today}``, and returns it.
-    Returns 503 when the scheduler is not running.
+    Runs the scheduler's single-flight daily-summary generation (fresh LLM
+    narrative over the 24h window, falling back to the latest briefing),
+    persists it under ``daily_digest_{today}`` (Beijing time), and returns
+    it.  Only one generation runs at a time: concurrent calls receive
+    HTTP 202 with ``{"available": false, "status": "generating"}`` instead
+    of triggering another paid LLM call.  Returns 503 when the scheduler
+    is not running.
     """
+    client_ip = request.client.host if request.client else "unknown"
+    if not _rate_limiter.check(client_ip):
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
     scheduler = get_scheduler()
     if not scheduler.is_running:
         raise HTTPException(status_code=503, detail="Scheduler is not running")
     try:
         import json
 
-        digest = await scheduler._generate_daily_summary()
+        digest = await scheduler.generate_daily_summary_singleflight()
         if digest is None:
-            raise HTTPException(status_code=500, detail="Daily digest generation failed")
+            # Another generation already holds the single-flight lock.
+            return StarletteJSONResponse(
+                {
+                    "available": False,
+                    "status": "generating",
+                    "date": daily_digest_date(),
+                },
+                status_code=202,
+            )
         storage = get_storage()
-        date = datetime.now().strftime("%Y-%m-%d")
+        date = daily_digest_date()
         await storage.memory_set(
             f"daily_digest_{date}", json.dumps(digest, ensure_ascii=False)
         )

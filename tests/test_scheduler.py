@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from .conftest import make_item, make_processed_item
-from messageinfra.config import Config, ProviderConfig
+from messageinfra.config import BudgetConfig, Config, ProviderConfig, StorageConfig
 from messageinfra.models import (
     FilterResult,
     InfoItem,
@@ -21,7 +21,7 @@ from messageinfra.models import (
     TrendReport,
     UserProfile,
 )
-from messageinfra.scheduler import Scheduler
+from messageinfra.scheduler import BEIJING_TIMEZONE, Scheduler, daily_digest_date
 
 
 # ---------------------------------------------------------------------------
@@ -2222,3 +2222,593 @@ class TestPrefilterBeforeTruncation:
             await scheduler.run_once()
 
         assert [i.title for i in captured["items"]] == [f"T{i}" for i in range(5)]
+
+
+# ---------------------------------------------------------------------------
+# Config wiring regression tests (finding: several Config fields were inert)
+# ---------------------------------------------------------------------------
+
+
+class TestConfigWiring:
+    """Config fields must actually reach the scheduler internals."""
+
+    def test_interval_defaults_to_config(self) -> None:
+        scheduler = Scheduler(config=Config(scheduler_interval_minutes=5))
+        assert scheduler._interval_minutes == 5
+
+    def test_explicit_interval_overrides_config(self) -> None:
+        scheduler = Scheduler(
+            config=Config(scheduler_interval_minutes=5), interval_minutes=60
+        )
+        assert scheduler._interval_minutes == 60
+
+    def test_storage_path_defaults_to_config(self) -> None:
+        scheduler = Scheduler(config=Config(storage=StorageConfig(db_path="cfg.db")))
+        assert scheduler._storage.db_path == "cfg.db"
+
+    def test_explicit_storage_path_overrides_config(self) -> None:
+        scheduler = Scheduler(
+            config=Config(storage=StorageConfig(db_path="cfg.db")),
+            storage_path="arg.db",
+        )
+        assert scheduler._storage.db_path == "arg.db"
+
+    @pytest.mark.asyncio
+    async def test_filter_threshold_forwarded_to_pipeline(
+        self, tmp_db_path: str
+    ) -> None:
+        """config.filter_threshold must reach ProcessRequest."""
+        scheduler = Scheduler(
+            config=Config(filter_threshold=0.9), storage_path=tmp_db_path
+        )
+        source = _make_source(items=[make_item()])
+        captured: dict = {}
+
+        async def fake_process(request, feedback_examples=None):
+            captured["threshold"] = request.filter_threshold
+            return _make_response(n_items=0)
+
+        with (
+            patch.object(scheduler._registry, "by_topics", return_value=[source]),
+            patch.object(scheduler._pipeline, "process", new_callable=AsyncMock, side_effect=fake_process),
+            patch.object(scheduler._storage, "save_batch", new_callable=AsyncMock, return_value=0),
+            patch.object(scheduler._storage, "existing_hashes", new_callable=AsyncMock, return_value=set()),
+            patch.object(scheduler._storage, "memory_set", new_callable=AsyncMock),
+        ):
+            await scheduler.run_once()
+
+        assert captured["threshold"] == 0.9
+
+    def test_apply_http_timeout_sets_source_timeout(self) -> None:
+        """config.http_timeout must reach BaseHTTPSource instances."""
+        from messageinfra.sources.rss import RssSource
+
+        scheduler = Scheduler(config=Config(http_timeout=42))
+        src = RssSource(url="https://example.com/feed", source_name="t")
+        assert src._timeout == 15  # source default before wiring
+        scheduler._apply_http_timeout([src])
+        assert src._timeout == 42
+
+    @pytest.mark.asyncio
+    async def test_run_once_applies_config_http_timeout(
+        self, tmp_db_path: str
+    ) -> None:
+        """run_once wires config.http_timeout into registry-built sources."""
+        from messageinfra.sources.rss import RssSource
+
+        scheduler = Scheduler(config=Config(http_timeout=42), storage_path=tmp_db_path)
+        src = RssSource(url="https://example.com/feed", source_name="t")
+        src.fetch = AsyncMock(return_value=[])
+        src.close = AsyncMock()
+
+        with (
+            patch.object(scheduler._registry, "by_topics", return_value=[src]),
+            patch.object(scheduler._storage, "memory_set", new_callable=AsyncMock),
+        ):
+            await scheduler.run_once()
+
+        assert src._timeout == 42
+
+
+# ---------------------------------------------------------------------------
+# Narrative budget enforcement (finding: direct LLM path ignored BudgetConfig)
+# ---------------------------------------------------------------------------
+
+
+class TestNarrativeBudget:
+    """The direct narrative path must honor BudgetConfig as on/off + cap."""
+
+    def _make_scheduler(self, tmp_db_path: str) -> Scheduler:
+        scheduler = Scheduler(storage_path=tmp_db_path)
+        scheduler._config.provider.name = "minimax"
+        scheduler._config.provider.api_key = "test-minimax-key"
+        scheduler._config.provider.model = "MiniMax-M3"
+        return scheduler
+
+    def _window_items(self) -> list[dict]:
+        return [
+            {
+                "id": "a",
+                "title": "Paper A",
+                "url": "https://arxiv.org/abs/2401.12345",
+                "source": "arxiv",
+                "urgency": "high",
+                "topics": ["ai"],
+                "summary": "A paper about agents.",
+                "processed_at": datetime.now(timezone.utc).isoformat(),
+            },
+        ]
+
+    @pytest.mark.asyncio
+    async def test_zero_cost_budget_skips_llm_and_copies_briefing(
+        self, tmp_db_path: str
+    ) -> None:
+        """max_cost_usd=0 -> no paid call; digest falls back to briefing copy."""
+        import json
+
+        import respx
+
+        scheduler = self._make_scheduler(tmp_db_path)
+        scheduler._config.budget = BudgetConfig(max_cost_usd=0)
+
+        briefing_json = json.dumps({"executive_summary": "old briefing"})
+
+        async def fake_get(key):
+            return briefing_json if key == "latest_briefing" else None
+
+        with (
+            patch.object(scheduler._storage, "memory_get", new=fake_get),
+            patch.object(
+                scheduler._storage,
+                "items_in_window",
+                new_callable=AsyncMock,
+                return_value=self._window_items(),
+            ),
+            respx.mock,
+        ):
+            route = respx.post(MINIMAX_CHAT_URL).mock(
+                return_value=_chat_response(_briefing_payload())
+            )
+            digest = await scheduler._generate_daily_summary()
+
+        assert not route.called  # no LLM call was made
+        assert digest is not None
+        assert digest["narrative_source"] == "briefing_copy"
+        assert digest["executive_summary"] == "old briefing"
+
+    @pytest.mark.asyncio
+    async def test_zero_token_budget_skips_llm(self, tmp_db_path: str) -> None:
+        """max_tokens=0 -> narrative skipped as well."""
+        scheduler = self._make_scheduler(tmp_db_path)
+        scheduler._config.budget = BudgetConfig(max_tokens=0)
+
+        narrative = await scheduler._generate_narrative(self._window_items())
+        assert narrative is None
+
+    @pytest.mark.asyncio
+    async def test_max_tokens_caps_narrative_call(self, tmp_db_path: str) -> None:
+        """A configured max_tokens below the default caps the chat call."""
+        import json as _json
+
+        import respx
+
+        scheduler = self._make_scheduler(tmp_db_path)
+        scheduler._config.budget = BudgetConfig(max_tokens=1234)
+
+        with (
+            patch.object(scheduler._storage, "memory_get", new_callable=AsyncMock, return_value=None),
+            patch.object(
+                scheduler._storage,
+                "items_in_window",
+                new_callable=AsyncMock,
+                return_value=self._window_items(),
+            ),
+            respx.mock,
+        ):
+            route = respx.post(MINIMAX_CHAT_URL).mock(
+                return_value=_chat_response(_briefing_payload())
+            )
+            digest = await scheduler._generate_daily_summary()
+
+        assert route.called
+        body = _json.loads(route.calls[0].request.content)
+        assert body["max_tokens"] == 1234
+        assert digest["narrative_source"] == "fresh"
+
+    @pytest.mark.asyncio
+    async def test_default_budget_keeps_default_max_tokens(
+        self, tmp_db_path: str
+    ) -> None:
+        """Default BudgetConfig (max_tokens=500k) leaves the 8000 cap in place."""
+        import json as _json
+
+        import respx
+
+        scheduler = self._make_scheduler(tmp_db_path)
+
+        with (
+            patch.object(scheduler._storage, "memory_get", new_callable=AsyncMock, return_value=None),
+            patch.object(
+                scheduler._storage,
+                "items_in_window",
+                new_callable=AsyncMock,
+                return_value=self._window_items(),
+            ),
+            respx.mock,
+        ):
+            route = respx.post(MINIMAX_CHAT_URL).mock(
+                return_value=_chat_response(_briefing_payload())
+            )
+            digest = await scheduler._generate_daily_summary()
+
+        assert route.called
+        body = _json.loads(route.calls[0].request.content)
+        assert body["max_tokens"] == 8000
+        assert digest["narrative_source"] == "fresh"
+
+
+# ---------------------------------------------------------------------------
+# Anthropic provider via the OpenAI-compatible endpoint
+# ---------------------------------------------------------------------------
+
+
+ANTHROPIC_CHAT_URL = "https://api.anthropic.com/v1/chat/completions"
+
+
+class TestAnthropicNarrativeProvider:
+    """anthropic must be usable for the narrative via the OpenAI-compat API."""
+
+    @pytest.mark.asyncio
+    async def test_anthropic_openai_compatible_provider(
+        self, tmp_db_path: str
+    ) -> None:
+        import json as _json
+
+        import respx
+
+        scheduler = Scheduler(storage_path=tmp_db_path)
+        scheduler._config.provider.name = "anthropic"
+        scheduler._config.provider.api_key = "sk-ant-test"
+        scheduler._config.provider.model = ""  # fall back to the default map
+
+        window_items = [
+            {
+                "id": "a",
+                "title": "Paper A",
+                "url": "https://example.com/a",
+                "source": "rss",
+                "urgency": "high",
+                "topics": ["ai"],
+                "summary": "s",
+                "processed_at": datetime.now(timezone.utc).isoformat(),
+            },
+        ]
+
+        with (
+            patch.object(scheduler._storage, "memory_get", new_callable=AsyncMock, return_value=None),
+            patch.object(
+                scheduler._storage,
+                "items_in_window",
+                new_callable=AsyncMock,
+                return_value=window_items,
+            ),
+            respx.mock,
+        ):
+            route = respx.post(ANTHROPIC_CHAT_URL).mock(
+                return_value=_chat_response(_briefing_payload())
+            )
+            digest = await scheduler._generate_daily_summary()
+
+        assert route.called
+        body = _json.loads(route.calls[0].request.content)
+        assert body["model"] == "claude-sonnet-4-5"
+        assert digest is not None
+        assert digest["narrative_source"] == "fresh"
+        assert digest["executive_summary"] == "LLM 生成的早报"
+
+
+# ---------------------------------------------------------------------------
+# Daily digest date helper (finding: UTC/Beijing date skew)
+# ---------------------------------------------------------------------------
+
+
+class TestDailyDigestDate:
+    """daily_digest_date must pin the digest key to the scheduler timezone."""
+
+    def test_utc_evening_rolls_to_next_beijing_day(self) -> None:
+        # 2026-05-27 20:00 UTC == 2026-05-28 04:00 in Beijing (UTC+8).
+        now = datetime(2026, 5, 27, 20, 0, tzinfo=timezone.utc)
+        assert daily_digest_date(now) == "2026-05-28"
+
+    def test_same_instant_in_beijing_tz(self) -> None:
+        now = datetime(2026, 5, 28, 1, 0, tzinfo=BEIJING_TIMEZONE)
+        assert daily_digest_date(now) == "2026-05-28"
+
+    def test_explicit_tz_override(self) -> None:
+        now = datetime(2026, 5, 27, 20, 0, tzinfo=timezone.utc)
+        assert daily_digest_date(now, tz=timezone.utc) == "2026-05-27"
+
+    @pytest.mark.asyncio
+    async def test_check_and_payload_share_date_helper(
+        self, tmp_db_path: str
+    ) -> None:
+        """The stored key and the payload date both come from daily_digest_date."""
+        import json
+
+        scheduler = Scheduler(storage_path=tmp_db_path)
+        memory: dict[str, str] = {}
+
+        async def fake_get(key):
+            return memory.get(key)
+
+        async def fake_set(key, value):
+            memory[key] = value
+
+        # 2026-05-27 17:30 Beijing == 2026-05-27 09:30 UTC; the digest key
+        # must be the Beijing date even though UTC is still the 27th too.
+        fixed_now = datetime(2026, 5, 27, 17, 30, 0)
+        _FakeDT = _make_fake_datetime(fixed_now)
+
+        with (
+            patch.object(scheduler._storage, "memory_get", new=fake_get),
+            patch.object(scheduler._storage, "memory_set", new=fake_set),
+            patch.object(scheduler._storage, "items_in_window", new_callable=AsyncMock, return_value=[]),
+            patch("messageinfra.scheduler.datetime", _FakeDT),
+        ):
+            await scheduler._check_and_run_daily_summary()
+
+        expected = daily_digest_date(
+            datetime(2026, 5, 27, 9, 30, tzinfo=timezone.utc),
+            tz=scheduler._scheduler_tz,
+        )
+        assert expected == "2026-05-27"
+        assert memory.get("last_daily_summary_date") == expected
+        digest = json.loads(memory[f"daily_digest_{expected}"])
+        assert digest["date"] == expected
+
+
+# ---------------------------------------------------------------------------
+# stop() cancels manual fetch tasks (finding: orphan tasks outlived storage)
+# ---------------------------------------------------------------------------
+
+
+class TestStopCancelsManualTasks:
+    """stop() must cancel in-flight manual tasks before closing storage."""
+
+    @pytest.mark.asyncio
+    async def test_stop_cancels_running_manual_task(self, tmp_db_path: str) -> None:
+        scheduler = Scheduler(topics=[], storage_path=tmp_db_path)
+        started = asyncio.Event()
+
+        async def _slow_once():
+            started.set()
+            await asyncio.sleep(60)
+            raise AssertionError("should have been cancelled")
+
+        with patch.object(scheduler, "run_once", side_effect=_slow_once):
+            task_id = scheduler.trigger_manual()
+            assert task_id is not None
+            await asyncio.wait_for(started.wait(), timeout=1)
+            await scheduler.stop()
+
+        record = scheduler.manual_task_status(task_id)
+        assert record["status"] == "cancelled"
+        assert record["finished_at"] is not None
+        assert not scheduler._manual_async_tasks  # handle removed by callback
+
+    @pytest.mark.asyncio
+    async def test_stop_waits_bounded_for_stubborn_task(
+        self, tmp_db_path: str
+    ) -> None:
+        """A task that ignores cancellation cannot block shutdown forever."""
+        scheduler = Scheduler(topics=[], storage_path=tmp_db_path)
+        started = asyncio.Event()
+
+        async def _stubborn_once():
+            started.set()
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                await asyncio.sleep(60)  # swallow the cancel, keep running
+
+        with (
+            patch.object(scheduler, "run_once", side_effect=_stubborn_once),
+            patch("messageinfra.scheduler.MANUAL_TASK_CANCEL_TIMEOUT", 0.2),
+        ):
+            task_id = scheduler.trigger_manual()
+            await asyncio.wait_for(started.wait(), timeout=1)
+            t0 = asyncio.get_running_loop().time()
+            await scheduler.stop()
+            elapsed = asyncio.get_running_loop().time() - t0
+
+        assert elapsed < 5  # bounded by the patched 0.2s timeout, not 60s
+        assert scheduler.manual_task_status(task_id) is not None
+
+    @pytest.mark.asyncio
+    async def test_stop_without_manual_tasks_is_noop(self, tmp_db_path: str) -> None:
+        scheduler = Scheduler(topics=[], storage_path=tmp_db_path)
+        await scheduler.stop()  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# Daily summary single-flight (finding 2: server-side refresh coordination)
+# ---------------------------------------------------------------------------
+
+
+class TestDailySummarySingleflight:
+    """generate_daily_summary_singleflight must serialize generation."""
+
+    @pytest.mark.asyncio
+    async def test_returns_none_when_lock_held(self, tmp_db_path: str) -> None:
+        scheduler = Scheduler(storage_path=tmp_db_path)
+        await scheduler._daily_summary_lock.acquire()
+        try:
+            with patch.object(
+                scheduler, "_generate_daily_summary", new_callable=AsyncMock
+            ) as mock_gen:
+                assert await scheduler.generate_daily_summary_singleflight() is None
+                mock_gen.assert_not_awaited()
+        finally:
+            scheduler._daily_summary_lock.release()
+
+    @pytest.mark.asyncio
+    async def test_generates_when_lock_free(self, tmp_db_path: str) -> None:
+        scheduler = Scheduler(storage_path=tmp_db_path)
+        with patch.object(
+            scheduler,
+            "_generate_daily_summary",
+            new_callable=AsyncMock,
+            return_value={"date": "2026-05-28"},
+        ) as mock_gen:
+            result = await scheduler.generate_daily_summary_singleflight()
+        assert result == {"date": "2026-05-28"}
+        mock_gen.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_concurrent_calls_are_single_flight(self, tmp_db_path: str) -> None:
+        scheduler = Scheduler(storage_path=tmp_db_path)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _slow_generate():
+            entered.set()
+            await release.wait()
+            return {"ok": True}
+
+        with patch.object(scheduler, "_generate_daily_summary", side_effect=_slow_generate):
+            first = asyncio.create_task(scheduler.generate_daily_summary_singleflight())
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            # Second concurrent caller gets None instead of a duplicate run.
+            assert await scheduler.generate_daily_summary_singleflight() is None
+            release.set()
+            assert await first == {"ok": True}
+
+    @pytest.mark.asyncio
+    async def test_auto_job_skips_when_refresh_in_progress(
+        self, tmp_db_path: str
+    ) -> None:
+        """_check_and_run_daily_summary must not generate while the lock is held."""
+        scheduler = Scheduler(storage_path=tmp_db_path)
+        memory: dict[str, str] = {}
+
+        async def fake_get(key):
+            return memory.get(key)
+
+        async def fake_set(key, value):
+            memory[key] = value
+
+        fixed_now = datetime(2026, 5, 28, 9, 30, 0)
+        _FakeDT = _make_fake_datetime(fixed_now)
+
+        await scheduler._daily_summary_lock.acquire()
+        try:
+            with (
+                patch.object(scheduler._storage, "memory_get", new=fake_get),
+                patch.object(scheduler._storage, "memory_set", new=fake_set),
+                patch.object(
+                    scheduler, "_generate_daily_summary", new_callable=AsyncMock
+                ) as mock_gen,
+                patch("messageinfra.scheduler.datetime", _FakeDT),
+            ):
+                await scheduler._check_and_run_daily_summary()
+        finally:
+            scheduler._daily_summary_lock.release()
+
+        mock_gen.assert_not_awaited()
+        assert "last_daily_summary_date" not in memory
+
+
+# ---------------------------------------------------------------------------
+# Semantic Scholar key resolution (finding: env var ignored config.source_keys)
+# ---------------------------------------------------------------------------
+
+
+class TestRelatedPapersKeyResolution:
+    """_attach_related_papers must prefer config.source_keys, env as fallback."""
+
+    def _make_scheduler(self, tmp_db_path: str) -> Scheduler:
+        scheduler = Scheduler(storage_path=tmp_db_path)
+        scheduler._config.provider.name = "minimax"
+        scheduler._config.provider.api_key = "test-minimax-key"
+        scheduler._config.provider.model = "MiniMax-M3"
+        return scheduler
+
+    def _window_items(self) -> list[dict]:
+        return [
+            {
+                "id": "a",
+                "title": "Paper A",
+                "url": "https://arxiv.org/abs/2401.12345",
+                "source": "arxiv",
+                "urgency": "high",
+                "topics": ["ai"],
+                "summary": "",
+                "processed_at": datetime.now(timezone.utc).isoformat(),
+                "metadata": {"arxiv_id": "2401.12345"},
+            },
+        ]
+
+    def _narrative_payload(self) -> dict:
+        return _briefing_payload(
+            must_read=[
+                {
+                    "title": "Paper A",
+                    "url": "https://arxiv.org/abs/2401.12345",
+                    "source": "arxiv",
+                    "why": "必读",
+                }
+            ],
+        )
+
+    async def _run_digest(self, scheduler: Scheduler, tmp_db_path: str):
+        import httpx
+        import respx
+
+        with (
+            patch.object(scheduler._storage, "memory_get", new_callable=AsyncMock, return_value=None),
+            patch.object(
+                scheduler._storage,
+                "items_in_window",
+                new_callable=AsyncMock,
+                return_value=self._window_items(),
+            ),
+            patch("messageinfra.scheduler.S2_POLITE_DELAY", 0),
+            respx.mock,
+        ):
+            respx.post(MINIMAX_CHAT_URL).mock(
+                return_value=_chat_response(self._narrative_payload())
+            )
+            route = respx.get(
+                "https://api.semanticscholar.org/recommendations/v1/papers/forpaper/ARXIV:2401.12345"
+            ).mock(return_value=httpx.Response(200, json={"recommendedPapers": []}))
+            digest = await scheduler._generate_daily_summary()
+        assert digest is not None
+        assert route.called
+        return route
+
+    @pytest.mark.asyncio
+    async def test_config_source_key_wins(self, tmp_db_path: str, monkeypatch) -> None:
+        monkeypatch.setenv("SEMANTICSCHOLAR_API_KEY", "s2-env-key")
+        scheduler = self._make_scheduler(tmp_db_path)
+        scheduler._config.source_keys = {"semanticscholar": "s2-config-key"}
+
+        route = await self._run_digest(scheduler, tmp_db_path)
+        assert route.calls[0].request.headers["x-api-key"] == "s2-config-key"
+
+    @pytest.mark.asyncio
+    async def test_env_var_fallback(self, tmp_db_path: str, monkeypatch) -> None:
+        monkeypatch.setenv("SEMANTICSCHOLAR_API_KEY", "s2-env-key")
+        scheduler = self._make_scheduler(tmp_db_path)
+        scheduler._config.source_keys = {}
+
+        route = await self._run_digest(scheduler, tmp_db_path)
+        assert route.calls[0].request.headers["x-api-key"] == "s2-env-key"
+
+    @pytest.mark.asyncio
+    async def test_no_key_sends_no_header(self, tmp_db_path: str, monkeypatch) -> None:
+        monkeypatch.delenv("SEMANTICSCHOLAR_API_KEY", raising=False)
+        scheduler = self._make_scheduler(tmp_db_path)
+        scheduler._config.source_keys = {}
+
+        route = await self._run_digest(scheduler, tmp_db_path)
+        assert "x-api-key" not in route.calls[0].request.headers
