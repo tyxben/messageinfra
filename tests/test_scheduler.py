@@ -1380,6 +1380,264 @@ class TestDailySummary:
         assert digest["items_count"] == 0
 
 
+class TestDailySummaryNarrative:
+    """Tests for the dynamic LLM narrative in the daily summary."""
+
+    def _make_scheduler_with_runtime(self, tmp_db_path: str, runtime) -> Scheduler:
+        scheduler = Scheduler(storage_path=tmp_db_path)
+        scheduler._pipeline._runtime = runtime
+        return scheduler
+
+    def _window_items(self) -> list[dict]:
+        return [
+            {
+                "id": "a",
+                "title": "Paper A",
+                "url": "https://arxiv.org/abs/2401.12345",
+                "source": "arxiv",
+                "urgency": "high",
+                "topics": ["ai"],
+                "summary": "A paper about agents.",
+                "processed_at": datetime.now(timezone.utc).isoformat(),
+                "metadata": {"arxiv_id": "2401.12345"},
+            },
+            {
+                "id": "b",
+                "title": "News B",
+                "url": "https://example.com/b",
+                "source": "rss",
+                "urgency": "low",
+                "topics": ["tech"],
+                "summary": "Some news.",
+                "processed_at": datetime.now(timezone.utc).isoformat(),
+                "metadata": {},
+            },
+        ]
+
+    @pytest.mark.asyncio
+    async def test_dynamic_narrative_from_window(self, tmp_db_path: str) -> None:
+        """Window items -> fresh LLM narrative lands in the digest payload."""
+        from .conftest import FakeRunResult, build_mock_runtime
+        from messageinfra.models import BriefingOverview, MustReadItem
+
+        runtime = build_mock_runtime()
+        runtime.run = AsyncMock(return_value=FakeRunResult(parsed=BriefingOverview(
+            executive_summary="LLM 生成的早报",
+            must_read=[MustReadItem(
+                title="Paper A", url="https://arxiv.org/abs/2401.12345",
+                source="arxiv", why="与当前工作直接相关", urgency="high",
+            )],
+            key_trends=["agent 框架升温"],
+            action_items=["读 Paper A"],
+            skip_summary="跳过 1 条",
+        )))
+        scheduler = self._make_scheduler_with_runtime(tmp_db_path, runtime)
+
+        with (
+            patch.object(scheduler._storage, "memory_get", new_callable=AsyncMock, return_value=None),
+            patch.object(
+                scheduler._storage, "items_in_window",
+                new_callable=AsyncMock, return_value=self._window_items(),
+            ),
+        ):
+            digest = await scheduler._generate_daily_summary()
+
+        assert digest is not None
+        assert digest["executive_summary"] == "LLM 生成的早报"
+        assert digest["key_trends"] == ["agent 框架升温"]
+        assert digest["action_items"] == ["读 Paper A"]
+        assert digest["must_read"][0]["title"] == "Paper A"
+        assert digest["must_read"][0]["why"] == "与当前工作直接相关"
+        # Stats still aggregated from the window
+        assert digest["items_count"] == 2
+        assert digest["stats"]["by_urgency"] == {"high": 1, "low": 1}
+        runtime.run.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_fallback_when_llm_fails(self, tmp_db_path: str) -> None:
+        """LLM failure -> fall back to copying latest_briefing."""
+        import json
+
+        from .conftest import build_mock_runtime
+
+        runtime = build_mock_runtime()
+        runtime.run = AsyncMock(side_effect=RuntimeError("llm down"))
+        scheduler = self._make_scheduler_with_runtime(tmp_db_path, runtime)
+
+        briefing_json = json.dumps({
+            "executive_summary": "old briefing",
+            "must_read": [{"title": "X"}],
+            "key_trends": ["trend1"],
+        })
+
+        async def fake_get(key):
+            return briefing_json if key == "latest_briefing" else None
+
+        with (
+            patch.object(scheduler._storage, "memory_get", new=fake_get),
+            patch.object(
+                scheduler._storage, "items_in_window",
+                new_callable=AsyncMock, return_value=self._window_items(),
+            ),
+        ):
+            digest = await scheduler._generate_daily_summary()
+
+        assert digest is not None
+        assert digest["executive_summary"] == "old briefing"
+        assert digest["must_read"] == [{"title": "X"}]
+        assert digest["key_trends"] == ["trend1"]
+        assert digest["stats"]["by_topic"] == {"ai": 1, "tech": 1}
+
+    @pytest.mark.asyncio
+    async def test_empty_window_uses_fallback_without_llm(self, tmp_db_path: str) -> None:
+        """Empty window -> no LLM call, latest_briefing fallback still works."""
+        import json
+
+        scheduler = Scheduler(storage_path=tmp_db_path)
+        mock_runtime = MagicMock()
+        scheduler._pipeline._runtime = mock_runtime
+
+        briefing_json = json.dumps({"executive_summary": "briefing copy"})
+
+        async def fake_get(key):
+            return briefing_json if key == "latest_briefing" else None
+
+        with (
+            patch.object(scheduler._storage, "memory_get", new=fake_get),
+            patch.object(
+                scheduler._storage, "items_in_window",
+                new_callable=AsyncMock, return_value=[],
+            ),
+        ):
+            digest = await scheduler._generate_daily_summary()
+
+        assert digest is not None
+        assert digest["executive_summary"] == "briefing copy"
+        assert digest["items_count"] == 0
+        mock_runtime.run.assert_not_called()
+
+
+class TestDailySummaryRelatedPapers:
+    """Tests for Semantic Scholar related-paper enrichment on must_read."""
+
+    def _make_scheduler(self, tmp_db_path: str, must_read_url: str) -> Scheduler:
+        from .conftest import FakeRunResult, build_mock_runtime
+        from messageinfra.models import BriefingOverview, MustReadItem
+
+        runtime = build_mock_runtime()
+        runtime.run = AsyncMock(return_value=FakeRunResult(parsed=BriefingOverview(
+            executive_summary="摘要",
+            must_read=[MustReadItem(
+                title="Paper A", url=must_read_url, source="arxiv", why="必读",
+            )],
+        )))
+        scheduler = Scheduler(storage_path=tmp_db_path)
+        scheduler._pipeline._runtime = runtime
+        return scheduler
+
+    def _window_items(self) -> list[dict]:
+        return [
+            {
+                "id": "a",
+                "title": "Paper A",
+                "url": "https://arxiv.org/abs/2401.12345",
+                "source": "arxiv",
+                "urgency": "high",
+                "topics": ["ai"],
+                "summary": "",
+                "processed_at": datetime.now(timezone.utc).isoformat(),
+                "metadata": {"arxiv_id": "2401.12345"},
+            },
+        ]
+
+    @pytest.mark.asyncio
+    async def test_related_papers_attached(self, tmp_db_path: str) -> None:
+        """must_read entry matching an arxiv window item gets related_papers."""
+        import httpx
+        import respx
+
+        scheduler = self._make_scheduler(tmp_db_path, "https://arxiv.org/abs/2401.12345")
+
+        with (
+            patch.object(scheduler._storage, "memory_get", new_callable=AsyncMock, return_value=None),
+            patch.object(
+                scheduler._storage, "items_in_window",
+                new_callable=AsyncMock, return_value=self._window_items(),
+            ),
+            patch("messageinfra.scheduler.S2_POLITE_DELAY", 0),
+            respx.mock,
+        ):
+            route = respx.get(
+                "https://api.semanticscholar.org/recommendations/v1/papers/forpaper/ARXIV:2401.12345"
+            ).mock(return_value=httpx.Response(200, json={
+                "recommendedPapers": [
+                    {"title": "Related One", "url": "https://www.semanticscholar.org/paper/1",
+                     "year": 2025, "citationCount": 42},
+                    {"title": "Related Two", "url": "https://www.semanticscholar.org/paper/2",
+                     "year": 2024, "citationCount": 7},
+                ],
+            }))
+            digest = await scheduler._generate_daily_summary()
+
+        assert route.called
+        related = digest["must_read"][0]["related_papers"]
+        assert related == [
+            {"title": "Related One", "url": "https://www.semanticscholar.org/paper/1",
+             "year": 2025, "citation_count": 42},
+            {"title": "Related Two", "url": "https://www.semanticscholar.org/paper/2",
+             "year": 2024, "citation_count": 7},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_related_papers_s2_failure_nonfatal(self, tmp_db_path: str) -> None:
+        """S2 failure leaves must_read intact and the digest is still generated."""
+        import httpx
+        import respx
+
+        scheduler = self._make_scheduler(tmp_db_path, "https://arxiv.org/abs/2401.12345")
+
+        with (
+            patch.object(scheduler._storage, "memory_get", new_callable=AsyncMock, return_value=None),
+            patch.object(
+                scheduler._storage, "items_in_window",
+                new_callable=AsyncMock, return_value=self._window_items(),
+            ),
+            patch("messageinfra.scheduler.S2_POLITE_DELAY", 0),
+            respx.mock,
+        ):
+            respx.get(
+                "https://api.semanticscholar.org/recommendations/v1/papers/forpaper/ARXIV:2401.12345"
+            ).mock(return_value=httpx.Response(500, json={"error": "boom"}))
+            digest = await scheduler._generate_daily_summary()
+
+        assert digest is not None
+        assert digest["executive_summary"] == "摘要"
+        assert "related_papers" not in digest["must_read"][0]
+
+    @pytest.mark.asyncio
+    async def test_no_arxiv_match_skips_lookup(self, tmp_db_path: str) -> None:
+        """must_read URL with no arxiv window item -> no S2 call, no error."""
+        import respx
+
+        scheduler = self._make_scheduler(tmp_db_path, "https://example.com/not-a-paper")
+
+        with (
+            patch.object(scheduler._storage, "memory_get", new_callable=AsyncMock, return_value=None),
+            patch.object(
+                scheduler._storage, "items_in_window",
+                new_callable=AsyncMock, return_value=self._window_items(),
+            ),
+            patch("messageinfra.scheduler.S2_POLITE_DELAY", 0),
+            respx.mock(assert_all_called=False),
+        ):
+            route = respx.route(host="api.semanticscholar.org")
+            digest = await scheduler._generate_daily_summary()
+
+        assert digest is not None
+        assert not route.called
+        assert "related_papers" not in digest["must_read"][0]
+
+
 class TestPrecomputeCaches:
     """Tests for Scheduler._precompute_caches — populates dashboard caches."""
 

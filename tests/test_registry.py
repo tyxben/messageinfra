@@ -21,6 +21,10 @@ from messageinfra.sources.newsapi import NewsApiSource
 from messageinfra.sources.reddit import RedditSource
 from messageinfra.sources.rss import RssSource
 from messageinfra.sources.search import DuckDuckGoSource
+from messageinfra.sources.semanticscholar import (
+    SemanticScholarRecommendationsSource,
+    SemanticScholarSource,
+)
 from messageinfra.sources.serper import SerperSource
 from messageinfra.sources.tavily import TavilySource
 
@@ -691,3 +695,49 @@ class TestAgentIdentityFeeds:
         assert "github:topic:verifiable-credentials" in names
         assert "github:topic:agent2agent" in names
         assert "hackernews:search:agent identity" in names
+
+
+# ---------------------------------------------------------------------------
+# Semantic Scholar — optional API key & recommendations source
+# ---------------------------------------------------------------------------
+
+
+class TestSemanticScholarOptionalKey:
+    def test_s2_sources_build_without_key(self):
+        """optional_key never skips the source — S2 works keyless (low quota)."""
+        reg = SourceRegistry()
+        names = [s.name for s in reg.by_topics(["ai"])]
+        assert any(n.startswith("s2:") for n in names)
+
+    def test_s2_recommend_builds_without_key(self):
+        reg = SourceRegistry()
+        sources = reg.by_topics(["ai"])
+        rec = [s for s in sources if s.name == "s2rec:ARXIV:2210.03629"]
+        assert len(rec) == 1
+        assert isinstance(rec[0], SemanticScholarRecommendationsSource)
+        assert rec[0].seed == "ARXIV:2210.03629"
+        assert rec[0].max_items == 10
+        assert rec[0].api_key == ""
+
+    def test_api_key_injected_when_configured(self):
+        reg = SourceRegistry(source_keys={"semanticscholar": "s2-key"})
+        sources = reg.by_topics(["ai"])
+        s2_sources = [
+            s
+            for s in sources
+            if isinstance(
+                s, (SemanticScholarSource, SemanticScholarRecommendationsSource)
+            )
+        ]
+        assert s2_sources
+        assert all(s.api_key == "s2-key" for s in s2_sources)
+
+    def test_world_model_seed(self):
+        reg = SourceRegistry()
+        names = [s.name for s in reg.by_topics(["world_model"])]
+        assert "s2rec:ARXIV:1803.10122" in names
+
+    def test_agent_identity_seed(self):
+        reg = SourceRegistry()
+        names = [s.name for s in reg.by_topics(["agent_identity"])]
+        assert "s2rec:ARXIV:2501.09674" in names

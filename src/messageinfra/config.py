@@ -156,6 +156,7 @@ class Config(BaseModel):
             "tavily": "TAVILY_API_KEY",
             "serper": "SERPER_API_KEY",
             "alphavantage": "ALPHAVANTAGE_API_KEY",
+            "semanticscholar": "SEMANTICSCHOLAR_API_KEY",
         }
         for name, env_var in _source_env_map.items():
             val = os.environ.get(env_var, "")

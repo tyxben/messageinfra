@@ -416,7 +416,7 @@ class Storage:
         if source:
             cursor = await self.db.execute(
                 f"""SELECT id, title, url, source, urgency, topics_json, summary_short,
-                       filter_score, credibility_score, processed_at
+                       filter_score, credibility_score, processed_at, original_json
                 FROM items WHERE filter_passed = 1 AND processed_at >= ? AND source = ?
                 {order_clause} LIMIT ?""",
                 (cutoff_str, source, limit),
@@ -424,27 +424,39 @@ class Storage:
         else:
             cursor = await self.db.execute(
                 f"""SELECT id, title, url, source, urgency, topics_json, summary_short,
-                       filter_score, credibility_score, processed_at
+                       filter_score, credibility_score, processed_at, original_json
                 FROM items WHERE filter_passed = 1 AND processed_at >= ?
                 {order_clause} LIMIT ?""",
                 (cutoff_str, limit),
             )
         rows = await cursor.fetchall()
-        return [
-            {
-                "id": r[0],
-                "title": r[1],
-                "url": r[2],
-                "source": r[3],
-                "urgency": r[4],
-                "topics": json.loads(r[5]),
-                "summary": r[6],
-                "filter_score": r[7],
-                "credibility_score": r[8],
-                "processed_at": r[9],
-            }
-            for r in rows
-        ]
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            metadata: dict[str, Any] = {}
+            raw_original = r[10]
+            if raw_original:
+                try:
+                    parsed = json.loads(raw_original)
+                    if isinstance(parsed, dict) and isinstance(parsed.get("metadata"), dict):
+                        metadata = parsed["metadata"]
+                except (json.JSONDecodeError, TypeError):
+                    metadata = {}
+            result.append(
+                {
+                    "id": r[0],
+                    "title": r[1],
+                    "url": r[2],
+                    "source": r[3],
+                    "urgency": r[4],
+                    "topics": json.loads(r[5]),
+                    "summary": r[6],
+                    "filter_score": r[7],
+                    "credibility_score": r[8],
+                    "processed_at": r[9],
+                    "metadata": metadata,
+                }
+            )
+        return result
 
     async def search_items(
         self, query: str, limit: int = 20, source: str | None = None

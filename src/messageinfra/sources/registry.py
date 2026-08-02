@@ -28,7 +28,7 @@ from .newsapi import NewsApiSource
 from .reddit import RedditSource
 from .rss import RssSource
 from .search import DuckDuckGoSource
-from .semanticscholar import SemanticScholarSource
+from .semanticscholar import SemanticScholarRecommendationsSource, SemanticScholarSource
 from .serper import SerperSource
 from .tavily import TavilySource
 
@@ -160,8 +160,9 @@ ALL_TOPICS = list(CURATED_FEEDS.keys())
 NATIVE_SOURCES: dict[str, list[dict]] = {
     "ai": [
         {"type": "arxiv", "kwargs": {"query": "cat:cs.AI OR cat:cs.CL", "max_items": 15}},
-        {"type": "semanticscholar", "kwargs": {"query": "AI agents tool use", "max_items": 10}},
-        {"type": "semanticscholar", "kwargs": {"query": "large language model reasoning", "max_items": 10}},
+        {"type": "semanticscholar", "kwargs": {"query": "AI agents tool use", "max_items": 10}, "optional_key": "semanticscholar"},
+        {"type": "semanticscholar", "kwargs": {"query": "large language model reasoning", "max_items": 10}, "optional_key": "semanticscholar"},
+        {"type": "s2_recommend", "kwargs": {"seed": "ARXIV:2210.03629", "max_items": 10}, "optional_key": "semanticscholar"},  # ReAct
         {"type": "lobsters", "kwargs": {"tag": "ai", "max_items": 15}},
         {"type": "reddit", "kwargs": {"subreddit": "MachineLearning", "sort": "hot", "max_items": 15}},
         {"type": "devto", "kwargs": {"tag": "ai", "max_items": 15}},
@@ -173,8 +174,8 @@ NATIVE_SOURCES: dict[str, list[dict]] = {
     "agent_safety": [
         {"type": "arxiv", "kwargs": {"query": 'all:"AI agent" AND (all:safety OR all:security OR all:reliability)', "max_items": 10}},
         {"type": "arxiv", "kwargs": {"query": 'all:"prompt injection" OR all:"tool misuse" OR all:"LLM security"', "max_items": 10}},
-        {"type": "semanticscholar", "kwargs": {"query": "AI agent safety reliability prompt injection tool use", "max_items": 10}},
-        {"type": "semanticscholar", "kwargs": {"query": "LLM agent evaluation monitoring failure modes", "max_items": 10}},
+        {"type": "semanticscholar", "kwargs": {"query": "AI agent safety reliability prompt injection tool use", "max_items": 10}, "optional_key": "semanticscholar"},
+        {"type": "semanticscholar", "kwargs": {"query": "LLM agent evaluation monitoring failure modes", "max_items": 10}, "optional_key": "semanticscholar"},
         {"type": "serper", "kwargs": {"query": "AI agent security prompt injection tool misuse", "search_type": "news"}, "key": "serper"},
         {"type": "tavily", "kwargs": {"query": "AI agent reliability monitoring safety prompt injection"}, "key": "tavily"},
     ],
@@ -195,7 +196,7 @@ NATIVE_SOURCES: dict[str, list[dict]] = {
     ],
     "science": [
         {"type": "arxiv", "kwargs": {"query": "cat:cs.LG OR cat:cs.CV", "max_items": 15}},
-        {"type": "semanticscholar", "kwargs": {"query": "machine learning", "max_items": 10}},
+        {"type": "semanticscholar", "kwargs": {"query": "machine learning", "max_items": 10}, "optional_key": "semanticscholar"},
         {"type": "reddit", "kwargs": {"subreddit": "science", "sort": "hot", "max_items": 15}},
     ],
     "opensource": [
@@ -215,8 +216,9 @@ NATIVE_SOURCES: dict[str, list[dict]] = {
     ],
     "world_model": [
         {"type": "arxiv", "kwargs": {"query": 'all:"world model" OR all:"world simulator"', "max_items": 15}},
-        {"type": "semanticscholar", "kwargs": {"query": "world models video prediction generation", "max_items": 10}},
-        {"type": "semanticscholar", "kwargs": {"query": "world model reinforcement learning planning", "max_items": 10}},
+        {"type": "semanticscholar", "kwargs": {"query": "world models video prediction generation", "max_items": 10}, "optional_key": "semanticscholar"},
+        {"type": "semanticscholar", "kwargs": {"query": "world model reinforcement learning planning", "max_items": 10}, "optional_key": "semanticscholar"},
+        {"type": "s2_recommend", "kwargs": {"seed": "ARXIV:1803.10122", "max_items": 10}, "optional_key": "semanticscholar"},  # Ha & Schmidhuber, World Models
         {"type": "reddit", "kwargs": {"subreddit": "reinforcementlearning", "sort": "hot", "max_items": 15}},
         # world-model research is largely open source — track new repos directly
         {"type": "github", "kwargs": {"query": "topic:world-model", "max_items": 10}},
@@ -226,8 +228,9 @@ NATIVE_SOURCES: dict[str, list[dict]] = {
     "agent_identity": [
         {"type": "arxiv", "kwargs": {"query": 'all:"agentic AI" AND (all:identity OR all:governance)', "max_items": 15}},
         {"type": "arxiv", "kwargs": {"query": 'all:"AI agent" AND (all:authentication OR all:authorization OR all:delegation)', "max_items": 10}},
-        {"type": "semanticscholar", "kwargs": {"query": "agentic AI identity governance authentication delegation", "max_items": 10}},
-        {"type": "semanticscholar", "kwargs": {"query": "AI agent authorization OAuth MCP access control", "max_items": 10}},
+        {"type": "semanticscholar", "kwargs": {"query": "agentic AI identity governance authentication delegation", "max_items": 10}, "optional_key": "semanticscholar"},
+        {"type": "semanticscholar", "kwargs": {"query": "AI agent authorization OAuth MCP access control", "max_items": 10}, "optional_key": "semanticscholar"},
+        {"type": "s2_recommend", "kwargs": {"seed": "ARXIV:2501.09674", "max_items": 10}, "optional_key": "semanticscholar"},  # Authenticated Delegation and Authorized AI Agents
         {"type": "reddit", "kwargs": {"subreddit": "mcp", "sort": "hot", "max_items": 15}},
         {"type": "reddit", "kwargs": {"subreddit": "AI_Agents", "sort": "hot", "max_items": 10}},
         # agent identity tooling is largely open source — track new repos directly
@@ -260,7 +263,12 @@ class SourceRegistry:
         return list(set(ALL_TOPICS) | set(self.custom_feeds.keys()))
 
     def _build_native_source(self, spec: dict) -> Source | None:
-        """Build a native source from a spec dict. Returns None if key is required but missing."""
+        """Build a native source from a spec dict.
+
+        Returns None if a required key (``"key"``) is missing.  An
+        ``"optional_key"`` is injected when configured but never skips the
+        source — e.g. Semantic Scholar works keyless on a low shared quota.
+        """
         key_name = spec.get("key")
         if key_name and key_name not in self.source_keys:
             return None  # Skip — API key not configured
@@ -268,6 +276,10 @@ class SourceRegistry:
         kwargs = dict(spec["kwargs"])
         if key_name:
             kwargs["api_key"] = self.source_keys[key_name]
+        else:
+            optional_key = spec.get("optional_key")
+            if optional_key and optional_key in self.source_keys:
+                kwargs["api_key"] = self.source_keys[optional_key]
 
         # Normalize the "limit" param — different sources use different names
         source_type = spec["type"]
@@ -290,6 +302,7 @@ class SourceRegistry:
             "serper": SerperSource,
             "alphavantage": AlphaVantageSource,
             "semanticscholar": SemanticScholarSource,
+            "s2_recommend": SemanticScholarRecommendationsSource,
         }
         cls = builders.get(source_type)
         if cls is None:

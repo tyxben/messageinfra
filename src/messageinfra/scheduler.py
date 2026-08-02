@@ -20,15 +20,26 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import httpx
+
+from .agents import PERSONALIZER_AGENT_PROMPT
 from .config import Config
-from .models import InfoItem, ProcessRequest, ProcessResponse, ProcessStats
+from .models import (
+    BriefingOverview,
+    InfoItem,
+    ProcessRequest,
+    ProcessResponse,
+    ProcessStats,
+)
 from .pipeline import Pipeline
 from .prefilter import prefilter_items
+from .profile import profile_to_prompt
 from .sources.registry import SourceRegistry
 from .storage import Storage
 from .trend import TrendAnalyzer
@@ -37,6 +48,14 @@ logger = logging.getLogger(__name__)
 
 PROCESS_REQUEST_ITEM_LIMIT = 200
 BEIJING_TIMEZONE = timezone(timedelta(hours=8), name="Asia/Shanghai")
+
+# Daily summary narrative: max window items sent to the LLM in one call.
+DAILY_SUMMARY_ITEM_LIMIT = 40
+# Polite delay (seconds) before each Semantic Scholar recommendations call.
+S2_POLITE_DELAY = 1.0
+S2_RECOMMENDATIONS_URL = (
+    "https://api.semanticscholar.org/recommendations/v1/papers/forpaper/ARXIV:{arxiv_id}"
+)
 
 
 def _parse_clock_minutes(value: str) -> int:
@@ -740,10 +759,12 @@ class Scheduler:
     async def _generate_daily_summary(self) -> dict[str, Any] | None:
         """Build the daily digest payload covering the past 24 hours.
 
-        Aggregates storage stats (counts by topic/source/urgency) and reuses
-        the most recent ``latest_briefing`` from memory for the narrative
-        sections.  No fresh LLM call is performed — this keeps the daily
-        summary cheap and deterministic.
+        Aggregates storage stats (counts by topic/source/urgency) and, when
+        the 24h window has items, generates a fresh narrative with the
+        personalizer prompt over the whole window.  Falls back to reusing
+        the most recent ``latest_briefing`` from memory when the window is
+        empty or the LLM call is unavailable/fails, so the daily summary is
+        never blocked by LLM issues.
         """
         import json
 
@@ -764,26 +785,36 @@ class Scheduler:
         top_topics = sorted(by_topic.items(), key=lambda kv: kv[1], reverse=True)[:10]
         top_sources = sorted(by_source.items(), key=lambda kv: kv[1], reverse=True)[:10]
 
-        # Reuse the latest briefing for narrative content
-        executive_summary = ""
-        must_read: list[dict[str, Any]] = []
-        topic_insights: list[dict[str, Any]] = []
-        key_trends: list[str] = []
-        action_items: list[str] = []
-        skip_summary = ""
+        narrative = await self._generate_narrative(items) if items else None
+        if narrative is not None:
+            executive_summary = narrative.executive_summary or ""
+            must_read = [m.model_dump() for m in narrative.must_read]
+            topic_insights = [t.model_dump() for t in narrative.topic_insights]
+            key_trends = list(narrative.key_trends)
+            action_items = list(narrative.action_items)
+            skip_summary = narrative.skip_summary or ""
+            await self._attach_related_papers(must_read, items)
+        else:
+            # Fallback: reuse the latest briefing for narrative content
+            executive_summary = ""
+            must_read = []
+            topic_insights = []
+            key_trends = []
+            action_items = []
+            skip_summary = ""
 
-        raw_briefing = await self._storage.memory_get("latest_briefing")
-        if raw_briefing:
-            try:
-                briefing = json.loads(raw_briefing)
-                executive_summary = briefing.get("executive_summary", "") or ""
-                must_read = briefing.get("must_read", []) or []
-                topic_insights = briefing.get("topic_insights", []) or []
-                key_trends = briefing.get("key_trends", []) or []
-                action_items = briefing.get("action_items", []) or []
-                skip_summary = briefing.get("skip_summary", "") or ""
-            except (json.JSONDecodeError, TypeError, AttributeError):
-                logger.warning("Failed to parse latest_briefing — daily summary will lack narrative")
+            raw_briefing = await self._storage.memory_get("latest_briefing")
+            if raw_briefing:
+                try:
+                    briefing = json.loads(raw_briefing)
+                    executive_summary = briefing.get("executive_summary", "") or ""
+                    must_read = briefing.get("must_read", []) or []
+                    topic_insights = briefing.get("topic_insights", []) or []
+                    key_trends = briefing.get("key_trends", []) or []
+                    action_items = briefing.get("action_items", []) or []
+                    skip_summary = briefing.get("skip_summary", "") or ""
+                except (json.JSONDecodeError, TypeError, AttributeError):
+                    logger.warning("Failed to parse latest_briefing — daily summary will lack narrative")
 
         now_utc = datetime.now(timezone.utc)
         date_str = now_utc.astimezone(self._scheduler_tz).strftime("%Y-%m-%d")
@@ -805,6 +836,129 @@ class Scheduler:
             },
             "is_daily": True,
         }
+
+    _URGENCY_RANK = {"high": 0, "medium": 1, "low": 2}
+
+    async def _generate_narrative(
+        self, items: list[dict[str, Any]]
+    ) -> BriefingOverview | None:
+        """Generate a fresh briefing narrative over the 24h window.
+
+        Reuses the pipeline's arcana runtime and the personalizer system
+        prompt, but asks for a :class:`BriefingOverview` directly — per-item
+        personalization scores are not needed for the daily summary.  The
+        window is capped at :data:`DAILY_SUMMARY_ITEM_LIMIT` items (high
+        urgency first, then most recent).  Returns None when the LLM is
+        unavailable or fails so the caller can fall back.
+        """
+        try:
+            # Two-stage stable sort: most recent first, then urgency rank.
+            ranked = sorted(
+                items, key=lambda it: str(it.get("processed_at") or ""), reverse=True
+            )
+            ranked = sorted(
+                ranked,
+                key=lambda it: self._URGENCY_RANK.get(str(it.get("urgency") or "low"), 2),
+            )[:DAILY_SUMMARY_ITEM_LIMIT]
+
+            goal_parts = [
+                f"Review the following {len(ranked)} information items collected over "
+                "the past 24 hours and produce a personalized daily briefing.\n"
+            ]
+            profile = self._pipeline.profile
+            if profile:
+                goal_parts.append(profile_to_prompt(profile) + "\n")
+            goal_parts.append("## Items\n\n" + self._format_window_items(ranked))
+
+            result = await self._pipeline.runtime.run(
+                "\n".join(goal_parts),
+                system=PERSONALIZER_AGENT_PROMPT,
+                response_format=BriefingOverview,
+            )
+            if not result.success or result.parsed is None:
+                logger.warning(
+                    "Daily summary narrative generation failed — falling back to latest_briefing"
+                )
+                return None
+            return result.parsed
+        except Exception:
+            logger.exception(
+                "Daily summary narrative generation failed — falling back to latest_briefing"
+            )
+            return None
+
+    @staticmethod
+    def _format_window_items(items: list[dict[str, Any]]) -> str:
+        """Format window item dicts for the personalizer prompt."""
+        parts = []
+        for i, it in enumerate(items):
+            lines = [
+                f"[Item {i}]",
+                f"Title: {it.get('title') or ''}",
+                f"Source: {it.get('source') or ''}",
+                f"URL: {it.get('url') or ''}",
+                f"Topics: {it.get('topics') or []}",
+                f"Urgency: {it.get('urgency') or 'low'}",
+            ]
+            summary = str(it.get("summary") or "").strip()
+            if summary:
+                lines.append(f"Summary: {summary[:300]}")
+            parts.append("\n".join(lines))
+        return "\n---\n".join(parts)
+
+    async def _attach_related_papers(
+        self, must_read: list[dict[str, Any]], items: list[dict[str, Any]]
+    ) -> None:
+        """Attach Semantic Scholar related-paper recommendations to must_read.
+
+        For each of the first entries whose URL matches a window item that
+        carries an ``arxiv_id`` in its metadata, query the S2 recommendations
+        API and attach up to 3 papers under ``related_papers``.  Best effort:
+        every failure is logged and skipped so the daily summary is never
+        affected.
+        """
+        by_url = {str(it.get("url")): it for it in items if it.get("url")}
+        api_key = os.environ.get("SEMANTICSCHOLAR_API_KEY", "").strip()
+        headers = {"x-api-key": api_key} if api_key else {}
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                for entry in must_read[:3]:
+                    try:
+                        item = by_url.get(str(entry.get("url") or ""))
+                        if not item:
+                            continue
+                        metadata = item.get("metadata")
+                        arxiv_id = metadata.get("arxiv_id") if isinstance(metadata, dict) else None
+                        if not arxiv_id:
+                            continue
+                        await asyncio.sleep(S2_POLITE_DELAY)  # polite rate limiting
+                        resp = await client.get(
+                            S2_RECOMMENDATIONS_URL.format(arxiv_id=arxiv_id),
+                            params={"limit": 3, "fields": "title,url,year,citationCount"},
+                            headers=headers,
+                        )
+                        resp.raise_for_status()
+                        papers = (resp.json() or {}).get("recommendedPapers") or []
+                        related = [
+                            {
+                                "title": p.get("title") or "",
+                                "url": p.get("url") or "",
+                                "year": p.get("year"),
+                                "citation_count": p.get("citationCount"),
+                            }
+                            for p in papers[:3]
+                            if isinstance(p, dict)
+                        ]
+                        if related:
+                            entry["related_papers"] = related
+                    except Exception:
+                        logger.warning(
+                            "Related-papers lookup failed for %s — skipping",
+                            entry.get("url"),
+                            exc_info=True,
+                        )
+        except Exception:
+            logger.warning("Related-papers enrichment failed — skipping", exc_info=True)
 
     # ------------------------------------------------------------------
     # Internal loop

@@ -1359,6 +1359,80 @@ class TestDailyDigestEndpoint:
         assert "异常" in data["message"]
 
 
+class TestDailyDigestRefreshEndpoint:
+    async def test_refresh_returns_new_payload(self, client):
+        """POST /api/v1/daily-digest/refresh regenerates, persists, returns payload."""
+        import messageinfra.server as srv
+        from datetime import datetime
+
+        today = datetime.now().strftime("%Y-%m-%d")
+        payload = {
+            "date": today,
+            "generated_at": "2026-05-28T09:00:00+00:00",
+            "items_count": 5,
+            "executive_summary": "重新生成的早报",
+            "must_read": [],
+            "is_daily": True,
+        }
+
+        mock_scheduler = MagicMock()
+        mock_scheduler.is_running = True
+        mock_scheduler._generate_daily_summary = AsyncMock(return_value=dict(payload))
+        srv._scheduler = mock_scheduler
+
+        mock_storage = AsyncMock()
+        srv._storage = mock_storage
+
+        resp = await client.post("/api/v1/daily-digest/refresh")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is True
+        assert data["executive_summary"] == "重新生成的早报"
+        assert data["items_count"] == 5
+
+        mock_scheduler._generate_daily_summary.assert_awaited_once()
+        mock_storage.memory_set.assert_awaited_once()
+        key, value = mock_storage.memory_set.await_args.args
+        assert key == f"daily_digest_{today}"
+        import json
+        assert json.loads(value)["executive_summary"] == "重新生成的早报"
+
+    async def test_refresh_503_when_scheduler_not_running(self, client):
+        """Scheduler not running -> 503, mirroring /api/v1/fetch."""
+        import messageinfra.server as srv
+
+        mock_scheduler = MagicMock()
+        mock_scheduler.is_running = False
+        srv._scheduler = mock_scheduler
+
+        resp = await client.post("/api/v1/daily-digest/refresh")
+        assert resp.status_code == 503
+        mock_scheduler._generate_daily_summary.assert_not_called()
+
+    async def test_refresh_auth_respected(self, client, monkeypatch):
+        """When a server key is configured, refresh requires the bearer token."""
+        import messageinfra.server as srv
+
+        mock_scheduler = MagicMock()
+        mock_scheduler.is_running = True
+        mock_scheduler._generate_daily_summary = AsyncMock(return_value={})
+        srv._scheduler = mock_scheduler
+        srv._storage = AsyncMock()
+
+        monkeypatch.setenv("MESSAGEINFRA_SERVER_KEY", "secret-key")
+
+        unauth = await client.post("/api/v1/daily-digest/refresh")
+        assert unauth.status_code == 401
+        mock_scheduler._generate_daily_summary.assert_not_called()
+
+        authed = await client.post(
+            "/api/v1/daily-digest/refresh",
+            headers={"Authorization": "Bearer secret-key"},
+        )
+        assert authed.status_code == 200
+        mock_scheduler._generate_daily_summary.assert_awaited_once()
+
+
 class TestSearchEndpoint:
     async def test_search_passes_bounded_limit(self, client):
         import messageinfra.server as srv

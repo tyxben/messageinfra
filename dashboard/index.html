@@ -1044,7 +1044,13 @@ function renderDailyDigest(d) {
   q('daily-mustread').innerHTML = mustread.slice(0,5).map(function(m){
     var url = m.url && /^https?:\/\//i.test(m.url) ? m.url : '';
     var title = url ? '<a href="'+esc(url)+'" target="_blank" rel="noopener noreferrer">'+esc(m.title||'')+'</a>' : esc(m.title||'');
-    return '<li>'+title+(m.why?' — '+esc(m.why):'')+'</li>';
+    var papers = (m.related_papers||[]).map(function(p){
+      var pu = (p.url&&/^https?:\/\//i.test(p.url)&&!/[\s"'<>]/.test(p.url)) ? p.url : '';
+      var pttl = esc(p.title||'链接') + (p.year ? ' ('+esc(String(p.year))+')' : '');
+      return pu ? '<a href="'+esc(pu)+'" target="_blank" rel="noopener noreferrer">'+pttl+'</a>' : pttl;
+    }).filter(Boolean).join('、');
+    var papersHtml = papers ? '<div style="margin-top:2px;font-size:12px;color:var(--muted)">相关研究: '+papers+'</div>' : '';
+    return '<li>'+title+(m.why?' — '+esc(m.why):'')+papersHtml+'</li>';
   }).join('') || '<li style="color:var(--muted)">暂无</li>';
   var insights = d.topic_insights || [];
   q('daily-insights').innerHTML = insights.slice(0,4).map(function(t){

@@ -117,6 +117,7 @@ docker compose up -d --build
 | `TAVILY_API_KEY` | Tavily AI 搜索源 | 可选，免费 1000 req/month（tavily.com） |
 | `SERPER_API_KEY` | Serper Google 搜索源 | 可选，免费 2500 req/month（serper.dev） |
 | `ALPHAVANTAGE_API_KEY` | Alpha Vantage 财经新闻源 | 可选，免费 25 req/day（alphavantage.co） |
+| `SEMANTICSCHOLAR_API_KEY` | Semantic Scholar 论文源（搜索 + 相关推荐） | 可选，无 key 也能用但共享配额极低；申请 https://www.semanticscholar.org/product/api#api-key-form |
 | `MESSAGEINFRA_SERVER_KEY` | HTTP API 鉴权 Bearer token | 为空 = **鉴权关闭**；设置后受保护端点需 `Authorization: Bearer <key>` |
 | `MESSAGEINFRA_AUTH_OPTIONAL` | 抑制“未设鉴权”的启动告警 | 设为 `1` / `true` 仅在 dev 下消除 warning |
 | `MESSAGEINFRA_CORS_ORIGINS` | 允许的 CORS 来源（逗号分隔） | 默认 `http://localhost:9990,http://127.0.0.1:9990` |
@@ -261,6 +262,7 @@ MCP 客户端配置示例（如 Claude Desktop 的 `mcpServers` 段）：
 | `GET /api/v1/briefing` | 最新生成的简报 |
 | `GET /api/v1/web3` | Web3 分类总览（`hours` 默认 168，按 vuln/chain/wallet/tech 分组） |
 | `GET /api/v1/daily-digest` | 指定日期的每日简报（`date`，默认今天） |
+| `POST /api/v1/daily-digest/refresh` | 手动重算今日每日简报并写回存储（需调度器运行中，未运行返回 503） |
 | `GET /api/v1/trends` | 趋势分析（`hours`，默认 168；`fresh`） |
 | `GET /api/v1/search` | 全文搜索（`q` 必填 ≥2 字符，`limit`，`source`） |
 | `POST /api/v1/item/{id}/analyze` | 条目深度分析（LLM 按需生成 + 缓存；`fresh=true` 重算） |

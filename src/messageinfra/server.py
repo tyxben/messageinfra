@@ -614,6 +614,38 @@ async def get_daily_digest(date: str | None = None) -> dict:
         return {"available": False, "date": date, "message": "简报数据异常"}
 
 
+@app.post("/api/v1/daily-digest/refresh", dependencies=[Depends(_check_auth)])
+async def refresh_daily_digest() -> dict:
+    """Regenerate today's daily digest on demand and return the new payload.
+
+    Runs the same ``_generate_daily_summary`` used by the scheduler's daily
+    job (fresh LLM narrative over the 24h window, falling back to the latest
+    briefing), persists it under ``daily_digest_{today}``, and returns it.
+    Returns 503 when the scheduler is not running.
+    """
+    scheduler = get_scheduler()
+    if not scheduler.is_running:
+        raise HTTPException(status_code=503, detail="Scheduler is not running")
+    try:
+        import json
+
+        digest = await scheduler._generate_daily_summary()
+        if digest is None:
+            raise HTTPException(status_code=500, detail="Daily digest generation failed")
+        storage = get_storage()
+        date = datetime.now().strftime("%Y-%m-%d")
+        await storage.memory_set(
+            f"daily_digest_{date}", json.dumps(digest, ensure_ascii=False)
+        )
+        digest["available"] = True
+        return digest
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("Daily digest refresh failed")
+        raise HTTPException(status_code=500, detail="Daily digest refresh failed") from e
+
+
 @app.get("/api/v1/search", dependencies=[Depends(_check_auth)])
 async def search_items(
     q: str = Query(default="", max_length=200),

@@ -3,7 +3,10 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock
 import httpx
 
-from messageinfra.sources.semanticscholar import SemanticScholarSource
+from messageinfra.sources.semanticscholar import (
+    SemanticScholarRecommendationsSource,
+    SemanticScholarSource,
+)
 
 
 class TestSemanticScholarSource:
@@ -161,3 +164,140 @@ class TestSemanticScholarSource:
         assert "Author0" in authors
         assert "Author4" in authors
         assert "Author5" not in authors
+
+    @pytest.mark.asyncio
+    async def test_fetch_sends_api_key_header(self):
+        mock_response = MagicMock()
+        mock_response.json.return_value = {"data": []}
+        mock_response.status_code = 200
+
+        src = SemanticScholarSource(query="test", api_key="s2-secret")
+        src._request_with_retry = AsyncMock(return_value=mock_response)
+
+        await src.fetch()
+        headers = src._request_with_retry.call_args.kwargs["headers"]
+        assert headers == {"x-api-key": "s2-secret"}
+
+    @pytest.mark.asyncio
+    async def test_fetch_without_api_key_sends_no_auth_header(self):
+        mock_response = MagicMock()
+        mock_response.json.return_value = {"data": []}
+        mock_response.status_code = 200
+
+        src = SemanticScholarSource(query="test")
+        src._request_with_retry = AsyncMock(return_value=mock_response)
+
+        await src.fetch()
+        headers = src._request_with_retry.call_args.kwargs["headers"]
+        assert headers == {}
+
+
+class TestSemanticScholarRecommendationsSource:
+    def test_name(self):
+        src = SemanticScholarRecommendationsSource(seed="ARXIV:2501.09674")
+        assert src.name == "s2rec:ARXIV:2501.09674"
+
+    @pytest.mark.asyncio
+    async def test_fetch_parses_response(self):
+        mock_response = MagicMock()
+        mock_response.json.return_value = {
+            "recommendedPapers": [
+                {
+                    "title": "Related Paper",
+                    "abstract": "Builds on the seed paper...",
+                    "url": "https://semanticscholar.org/paper/456",
+                    "year": 2025,
+                    "citationCount": 7,
+                    "venue": "ICLR",
+                    "authors": [{"name": "Alice"}, {"name": "Bob"}],
+                    "publicationDate": "2025-02-01",
+                    "externalIds": {"ArXiv": "2502.11111"},
+                }
+            ]
+        }
+        mock_response.status_code = 200
+
+        src = SemanticScholarRecommendationsSource(seed="ARXIV:2501.09674", max_items=5)
+        src._request_with_retry = AsyncMock(return_value=mock_response)
+
+        items = await src.fetch()
+        assert len(items) == 1
+        item = items[0]
+        assert item.source == "s2rec:ARXIV:2501.09674"
+        assert item.title == "Related Paper"
+        assert item.content == "Builds on the seed paper..."
+        assert item.metadata["paper"] is True
+        assert item.metadata["arxiv_id"] == "2502.11111"
+        assert item.metadata["citations"] == 7
+        assert item.metadata["seed"] == "ARXIV:2501.09674"
+
+        # Correct endpoint and params
+        call = src._request_with_retry.call_args
+        assert "recommendations/v1/papers/forpaper/ARXIV:2501.09674" in call.args[1]
+        assert call.kwargs["params"]["limit"] == 5
+
+    @pytest.mark.asyncio
+    async def test_fetch_uses_arxiv_url_fallback(self):
+        mock_response = MagicMock()
+        mock_response.json.return_value = {
+            "recommendedPapers": [
+                {
+                    "title": "ArXiv Only",
+                    "abstract": "Abstract.",
+                    "url": "",
+                    "authors": [],
+                    "publicationDate": "2025-01-01",
+                    "externalIds": {"ArXiv": "2503.99999"},
+                }
+            ]
+        }
+        mock_response.status_code = 200
+
+        src = SemanticScholarRecommendationsSource(seed="ARXIV:2501.09674")
+        src._request_with_retry = AsyncMock(return_value=mock_response)
+
+        items = await src.fetch()
+        assert items[0].url == "https://arxiv.org/abs/2503.99999"
+
+    @pytest.mark.asyncio
+    async def test_fetch_sends_api_key_header(self):
+        mock_response = MagicMock()
+        mock_response.json.return_value = {"recommendedPapers": []}
+        mock_response.status_code = 200
+
+        src = SemanticScholarRecommendationsSource(
+            seed="ARXIV:1803.10122", api_key="s2-secret"
+        )
+        src._request_with_retry = AsyncMock(return_value=mock_response)
+
+        await src.fetch()
+        headers = src._request_with_retry.call_args.kwargs["headers"]
+        assert headers == {"x-api-key": "s2-secret"}
+
+    @pytest.mark.asyncio
+    async def test_fetch_empty_response(self):
+        mock_response = MagicMock()
+        mock_response.json.return_value = {"recommendedPapers": []}
+        mock_response.status_code = 200
+
+        src = SemanticScholarRecommendationsSource(seed="ARXIV:1803.10122")
+        src._request_with_retry = AsyncMock(return_value=mock_response)
+
+        items = await src.fetch()
+        assert items == []
+
+    @pytest.mark.asyncio
+    async def test_fetch_api_error_raises_source_error(self):
+        src = SemanticScholarRecommendationsSource(seed="ARXIV:1803.10122")
+        src._request_with_retry = AsyncMock(
+            side_effect=httpx.HTTPStatusError(
+                "429", request=MagicMock(), response=MagicMock()
+            )
+        )
+
+        from messageinfra.sources.base import SourceError
+
+        with pytest.raises(
+            SourceError, match="Semantic Scholar recommendations API failed"
+        ):
+            await src.fetch()
