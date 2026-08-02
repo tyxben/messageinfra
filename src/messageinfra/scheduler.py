@@ -50,7 +50,7 @@ PROCESS_REQUEST_ITEM_LIMIT = 200
 BEIJING_TIMEZONE = timezone(timedelta(hours=8), name="Asia/Shanghai")
 
 # Daily summary narrative: max window items sent to the LLM in one call.
-DAILY_SUMMARY_ITEM_LIMIT = 40
+DAILY_SUMMARY_ITEM_LIMIT = 25
 # Polite delay (seconds) before each Semantic Scholar recommendations call.
 S2_POLITE_DELAY = 1.0
 S2_RECOMMENDATIONS_URL = (

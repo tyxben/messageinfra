@@ -19,6 +19,9 @@ services:
       - MESSAGEINFRA_PROFILE=/app/profile.yaml
       - MESSAGEINFRA_ARCHIVE_RETENTION_DAYS=7
       - MESSAGEINFRA_ARCHIVE_DIR=/data/archives
+      # arcana's per-request LLM timeout defaults to 30s — too short for
+      # reasoning models (e.g. MiniMax-M3) on large briefing prompts.
+      - DEFAULT_TIMEOUT_MS=120000
     restart: unless-stopped
     logging:
       driver: json-file
