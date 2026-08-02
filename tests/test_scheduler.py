@@ -1488,6 +1488,37 @@ class TestDailySummaryNarrative:
         assert fallback_call.kwargs["model"] == "deepseek-v4-flash"
 
     @pytest.mark.asyncio
+    async def test_provider_fallback_on_unusable_result(self, tmp_db_path: str) -> None:
+        """Primary completes but fails structured parsing (e.g. reasoning
+        model <think> output) -> fallback provider is tried too."""
+        from .conftest import FakeRunResult, build_mock_runtime
+        from messageinfra.models import BriefingOverview
+
+        runtime = build_mock_runtime()
+        runtime.run = AsyncMock(
+            side_effect=[
+                FakeRunResult(parsed=None, success=False, output="<think>..."),
+                FakeRunResult(parsed=BriefingOverview(executive_summary="fallback 早报")),
+            ]
+        )
+        scheduler = self._make_scheduler_with_runtime(tmp_db_path, runtime)
+        scheduler._config.extra_providers = {"deepseek": "sk-test"}
+
+        with (
+            patch.object(scheduler._storage, "memory_get", new_callable=AsyncMock, return_value=None),
+            patch.object(
+                scheduler._storage, "items_in_window",
+                new_callable=AsyncMock, return_value=self._window_items(),
+            ),
+        ):
+            digest = await scheduler._generate_daily_summary()
+
+        assert digest is not None
+        assert digest["executive_summary"] == "fallback 早报"
+        assert runtime.run.await_count == 2
+        assert runtime.run.await_args_list[1].kwargs["provider"] == "deepseek"
+
+    @pytest.mark.asyncio
     async def test_provider_fallback_all_fail_returns_none(self, tmp_db_path: str) -> None:
         """Every provider failing -> narrative None -> briefing copy fallback."""
         from .conftest import build_mock_runtime

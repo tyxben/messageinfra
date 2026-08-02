@@ -1038,7 +1038,7 @@ FALLBACK_PROVIDER_MODELS = {"deepseek": "deepseek-v4-flash"}
 
 
 async def run_with_provider_fallback(
-    runtime, goal: str, fallback_providers: dict[str, str], **kwargs
+    runtime, goal: str, fallback_providers: dict[str, str], ok=None, **kwargs
 ):
     """``runtime.run`` with explicit cross-provider fallback.
 
@@ -1046,19 +1046,30 @@ async def run_with_provider_fallback(
     registered fallback provider with ``provider=<name>`` and a
     provider-appropriate model (see :data:`FALLBACK_PROVIDER_MODELS`; when
     no override is known the provider's own default model is used).
-    Re-raises the last error when every provider fails.
+
+    A completed run can still be unusable (e.g. a reasoning model answers
+    with ``<think>`` text that fails structured parsing), so ``ok`` — a
+    predicate on the run result — also triggers the next provider when it
+    returns False.  Re-raises the last error when every provider fails.
     """
-    try:
-        return await runtime.run(goal, **kwargs)
-    except Exception as last_error:
-        for name in fallback_providers:
-            try:
-                return await runtime.run(
-                    goal,
-                    provider=name,
-                    model=FALLBACK_PROVIDER_MODELS.get(name),
-                    **kwargs,
-                )
-            except Exception as fallback_error:  # noqa: BLE001 - try next provider
-                last_error = fallback_error
-        raise last_error
+    attempts = [(None, None)] + [
+        (name, FALLBACK_PROVIDER_MODELS.get(name)) for name in fallback_providers
+    ]
+    last_error: Exception | None = None
+    for provider, model in attempts:
+        call = dict(kwargs)
+        if provider is not None:
+            call["provider"] = provider
+        if model is not None:
+            call["model"] = model
+        try:
+            result = await runtime.run(goal, **call)
+        except Exception as exc:  # noqa: BLE001 - try next provider
+            last_error = exc
+            continue
+        if ok is None or ok(result):
+            return result
+        last_error = RuntimeError(
+            f"run on provider {provider or 'default'} completed but result was not usable"
+        )
+    raise last_error  # type: ignore[misc]

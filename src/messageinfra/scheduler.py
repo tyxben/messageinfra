@@ -37,7 +37,7 @@ from .models import (
     ProcessResponse,
     ProcessStats,
 )
-from .pipeline import Pipeline, run_with_provider_fallback
+from .pipeline import Pipeline, _fix_parse_error, run_with_provider_fallback
 from .prefilter import prefilter_items
 from .profile import profile_to_prompt
 from .sources.registry import SourceRegistry, _safe_error
@@ -897,8 +897,10 @@ class Scheduler:
                 self._pipeline.runtime,
                 "\n".join(goal_parts),
                 self._config.extra_providers,
+                ok=lambda r: r.success and r.parsed is not None,
                 system=PERSONALIZER_AGENT_PROMPT,
                 response_format=BriefingOverview,
+                on_parse_error=_fix_parse_error,
             )
             if not result.success or result.parsed is None:
                 logger.warning(
