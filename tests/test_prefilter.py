@@ -92,3 +92,26 @@ class TestDedupItems:
         result = dedup_items(items, seen_hashes=seen)
         assert len(result) == 1
         assert result[0].content == "New item"
+
+
+class TestCJKKeywords:
+    def test_two_char_cjk_keywords_kept(self):
+        """2-char Chinese words (公链/钱包/漏洞) are valid relevance keywords."""
+        profile = UserProfile(interests=[{"topic": "公链 钱包", "weight": 0.8}])
+        items = [
+            InfoItem(source="test", title="以太坊主网升级", content="公链性能提升"),
+            InfoItem(source="test", title="random news", content="nothing relevant here"),
+        ]
+        keep, skip = prefilter_items(items, profile, max_items=len(items))
+        assert [i.title for i in keep] == ["以太坊主网升级"]
+
+    def test_two_char_latin_keywords_still_dropped(self):
+        """Short latin tokens like 'ai' remain excluded to avoid noise."""
+        profile = UserProfile(interests=[{"topic": "ai", "weight": 0.8}])
+        items = [
+            InfoItem(source="test", title="ai news", content="ai everywhere"),
+            InfoItem(source="test", title="another", content="more ai"),
+        ]
+        keep, _ = prefilter_items(items, profile, max_items=2)
+        # "ai" is not a usable keyword → both score 0 → backfill caps at max//2
+        assert len(keep) == 1

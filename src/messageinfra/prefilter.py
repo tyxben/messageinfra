@@ -10,6 +10,17 @@ import re
 from .models import InfoItem, UserProfile
 
 
+def _is_meaningful_keyword(word: str) -> bool:
+    """Whether a word is usable as a relevance keyword.
+
+    English needs len > 2 to avoid noise ("ai", "ml"), but 2-char CJK words
+    carry full semantics (公链, 钱包, 漏洞, 被盗…) and must be kept.
+    """
+    if len(word) > 2:
+        return True
+    return len(word) == 2 and any("\u4e00" <= c <= "\u9fff" for c in word)
+
+
 def prefilter_items(
     items: list[InfoItem],
     profile: UserProfile | None = None,
@@ -32,18 +43,18 @@ def prefilter_items(
         # Split topic and note into individual keywords
         for word in re.split(r'[,\s/]+', topic):
             w = word.strip()
-            if w and len(w) > 2:
+            if w and _is_meaningful_keyword(w):
                 keywords[w] = max(keywords.get(w, 0), weight)
         for word in re.split(r'[,\s/]+', note):
             w = word.strip()
-            if w and len(w) > 2:
+            if w and _is_meaningful_keyword(w):
                 keywords[w] = max(keywords.get(w, 0), weight * 0.5)
 
     # Add current_focus keywords at high weight
     for focus in profile.current_focus:
         for word in re.split(r'[,\s/]+', focus.lower()):
             w = word.strip()
-            if w and len(w) > 2:
+            if w and _is_meaningful_keyword(w):
                 keywords[w] = max(keywords.get(w, 0), 0.9)
 
     # Score each item

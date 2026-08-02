@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Web3 学习雷达</title>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --text:#26282e;--muted:#6f7580;--muted-strong:#3f4450;
+  --accent:#0d9488;--accent-2:#0284c7;
+  --grad:linear-gradient(135deg,#0d9488,#0284c7);
+  --red:#dc2626;--amber:#d97706;--green:#059669;
+  --glass:#ffffff;--glass-2:#f5f3ed;
+  --border:#e3ded2;--border-strong:#cfc9ba;
+  --shadow:0 1px 2px rgba(60,54,40,.06);
+  --glow:0 0 0 1px rgba(13,148,136,.3);
+  --radius:8px;--radius-sm:6px;
+}
+body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Segoe UI",sans-serif;color:var(--text);font-size:13px;line-height:1.6;min-height:100vh;
+  background:#f4f2ec;-webkit-font-smoothing:antialiased}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:rgba(38,40,46,.16);border-radius:8px;border:2px solid transparent;background-clip:padding-box}
+::-webkit-scrollbar-thumb:hover{background:rgba(13,148,136,.45);background-clip:padding-box}
+
+/* ---- App shell: sidebar ---- */
+.sidebar{position:fixed;top:0;left:0;bottom:0;width:216px;background:var(--glass);border-right:1px solid var(--border);
+  display:flex;flex-direction:column;padding:18px 12px;z-index:30;overflow-y:auto}
+.brand{font-size:15px;font-weight:700;padding:0 8px 14px;border-bottom:1px solid var(--border);margin-bottom:12px}
+.brand .sub{display:block;font-size:11px;color:var(--muted);font-weight:400;margin-top:2px}
+.side-label{font-size:10px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);padding:0 8px;margin:4px 0 6px}
+.side-nav{display:flex;flex-direction:column;gap:2px;margin-bottom:14px}
+.side-nav a{padding:7px 10px;border-radius:6px;color:var(--muted-strong);text-decoration:none;font-size:13px;font-weight:500;transition:all .15s}
+.side-nav a:hover{background:var(--glass-2);color:var(--text)}
+.side-nav a.active{background:rgba(13,148,136,.1);color:#0f766e;font-weight:600}
+.side-sec{display:flex;flex-direction:column;gap:1px;flex:1}
+.side-sec a{padding:5px 10px;border-radius:6px;color:var(--muted);text-decoration:none;font-size:12px;transition:all .15s}
+.side-sec a:hover{background:var(--glass-2);color:var(--text)}
+.side-foot{border-top:1px solid var(--border);padding-top:12px;margin-top:12px;font-size:11px;color:var(--muted)}
+.topbar{margin-left:216px;padding:12px 24px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;position:sticky;top:0;z-index:20;
+  background:rgba(244,242,236,.92);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-bottom:1px solid var(--border)}
+@media(max-width:900px){.sidebar{position:static;width:100%;flex-direction:row;flex-wrap:wrap;align-items:center;padding:10px 14px;border-right:none;border-bottom:1px solid var(--border)}.brand{border:none;padding:0 10px 0 0;margin:0}.side-label{display:none}.side-nav{flex-direction:row;margin:0}.side-sec{display:none}.side-foot{border:none;margin:0 0 0 auto;padding:0}.topbar{margin-left:0}}
+/* ---- Top toolbar ---- */
+.header{padding:0 24px;display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;z-index:20;min-height:52px;gap:12px;flex-wrap:wrap;
+  background:rgba(244,242,236,.92);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+  border-bottom:1px solid var(--border)}
+.header h1{font-size:15px;font-weight:700;letter-spacing:-.01em;color:var(--text)}
+.header h1 .sub{font-weight:400;color:var(--muted);margin-left:10px;font-size:12px}
+.header-right{display:flex;align-items:center;gap:10px;font-size:12px;color:var(--muted);flex-wrap:wrap;padding:8px 0}
+.nav-link{color:var(--muted-strong);text-decoration:none;padding:4px 12px;border-radius:6px;font-size:12px;border:1px solid transparent}
+.nav-link:hover{color:var(--accent);border-color:var(--border-strong);background:var(--glass)}
+.main{max-width:1100px;margin:0;padding:20px 24px 40px;margin-left:216px}
+/* ---- Metric strip ---- */
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:0;margin-bottom:20px;background:var(--glass);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);overflow:hidden}
+.stat-card{padding:14px 18px;cursor:pointer;border-left:1px solid var(--border);transition:background .15s}
+.stat-card:first-child{border-left:none}
+.stat-card:hover{background:var(--glass-2)}
+.stat-card .label{font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin-bottom:4px}
+.stat-card .value{font-size:24px;font-weight:700;letter-spacing:-.02em;color:var(--text);line-height:1.2;font-variant-numeric:tabular-nums}
+.stat-card .value.danger{color:var(--red)}
+.stat-card .value.chain{color:#0284c7}
+.stat-card .value.wallet{color:var(--amber)}
+/* ---- Panels ---- */
+.panel{background:var(--glass);border:1px solid var(--border);border-radius:var(--radius);padding:18px 20px;box-shadow:var(--shadow);margin-bottom:20px}
+.panel h3{font-size:13px;font-weight:700;color:var(--text);display:flex;align-items:center;gap:8px;margin:0 0 4px;padding-bottom:10px;border-bottom:1px solid var(--border);cursor:pointer;user-select:none}
+.panel h3 .caret{font-size:10px;color:var(--muted);transition:transform .2s}
+.panel.collapsed h3 .caret{transform:rotate(-90deg)}
+.panel.collapsed .desc,.panel.collapsed .panel-body{display:none}
+.panel .desc{font-size:11px;color:var(--muted);margin:8px 0 14px}
+.fbtn{padding:4px 12px;border:1px solid var(--border-strong);border-radius:6px;background:var(--glass);color:var(--muted-strong);cursor:pointer;font-size:12px;transition:all .15s}
+.fbtn:hover{border-color:var(--accent);color:var(--accent)}
+.fbtn.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+.fbtn:disabled{opacity:.55;cursor:default}
+.fbtn-primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+.fetch-note{font-size:12px;color:var(--muted)}
+.fetch-note.success{color:var(--green)}
+.fetch-note.error{color:var(--red)}
+.updated{font-size:11px;color:var(--muted)}
+/* skeleton */
+.skel{border-radius:var(--radius-sm);padding:14px 16px;margin-bottom:8px;background:var(--glass);border:1px solid var(--border)}
+.skel .line{height:11px;border-radius:4px;background:linear-gradient(90deg,var(--glass-2) 25%,rgba(13,148,136,.1) 50%,var(--glass-2) 75%);background-size:200% 100%;animation:shimmer 1.4s infinite;margin-bottom:9px}
+.skel .line.w60{width:60%}.skel .line.w40{width:40%}.skel .line.w80{width:80%}
+@keyframes shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
+/* cards */
+.card{background:var(--glass);border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px 16px;margin-bottom:8px;cursor:pointer;transition:border-color .15s,background .15s;position:relative}
+.card:hover{border-color:var(--border-strong);background:#fcfbf8}
+.card.vuln{border-left:3px solid var(--red)}
+.card.chain{border-left:3px solid #0284c7}
+.card.wallet{border-left:3px solid var(--amber)}
+.card .title{font-weight:600;font-size:13px;margin-bottom:5px;line-height:1.5}
+.card .title a{color:inherit;text-decoration:none}
+.card .title a:hover{color:var(--accent)}
+.card .meta{display:flex;align-items:center;gap:9px;flex-wrap:wrap;font-size:11px;color:var(--muted);margin-bottom:5px}
+.src-badge{display:inline-flex;align-items:center;gap:5px;padding:1px 8px;border-radius:4px;font-size:10px;font-weight:600;background:rgba(13,148,136,.08);color:#0f766e;border:1px solid rgba(13,148,136,.22)}
+.src-badge a{color:inherit;text-decoration:none}
+.src-badge a:hover{text-decoration:underline}
+.cred{font-weight:600;font-variant-numeric:tabular-nums}
+.cred.low{color:var(--red)}.cred.mid{color:var(--amber)}.cred.high{color:var(--green)}
+.urg{font-size:10px;padding:1px 7px;border-radius:4px;font-weight:600}
+.urg.high{background:#fef2f2;color:#dc2626}
+.urg.medium{background:#fffbeb;color:#b45309}
+.urg.low{background:var(--glass-2);color:var(--muted)}
+.card .summary{font-size:12px;color:var(--muted-strong);line-height:1.65}
+.card .ext{font-size:11px;color:var(--accent);text-decoration:none;margin-left:8px}
+.card .ext:hover{text-decoration:underline}
+.empty{color:var(--muted);font-size:12px;padding:12px 4px}
+/* modal */
+.modal-backdrop{position:fixed;inset:0;background:rgba(38,36,32,.4);backdrop-filter:blur(4px);display:none;align-items:center;justify-content:center;z-index:50;padding:16px}
+.modal-backdrop.open{display:flex}
+.modal{background:#fff;border:1px solid var(--border-strong);border-radius:10px;max-width:720px;width:100%;max-height:85vh;overflow-y:auto;padding:22px 24px;box-shadow:0 16px 48px rgba(60,54,40,.2)}
+.modal h2{font-size:16px;margin-bottom:10px;line-height:1.45}
+.modal .meta{font-size:11px;color:var(--muted);margin-bottom:14px;display:flex;gap:10px;flex-wrap:wrap}
+.modal .body{font-size:12px;color:var(--muted-strong);line-height:1.75;white-space:pre-wrap;word-break:break-word}
+.modal .close{float:right;background:var(--glass);border:1px solid var(--border-strong);color:var(--muted-strong);border-radius:6px;padding:3px 11px;cursor:pointer;font-size:12px}
+.modal .close:hover{color:var(--text);border-color:var(--accent)}
+/* ---- Main + rail layout ---- */
+.layout{display:grid;grid-template-columns:minmax(0,2fr) minmax(300px,1fr);gap:20px}
+.col-main,.col-rail{display:flex;flex-direction:column;gap:20px;min-width:0}
+.col-main .panel,.col-rail .panel{margin-bottom:0}
+@media(max-width:1000px){.layout{grid-template-columns:1fr}}
+@media(max-width:900px){.main{margin-left:0}}
+@media(max-width:700px){.stats{grid-template-columns:repeat(2,1fr)}.stat-card:nth-child(3){border-left:none}.stat-card{border-top:1px solid var(--border)}.stat-card:nth-child(-n+2){border-top:none}.header{flex-direction:column;gap:6px;align-items:flex-start;padding:10px 16px}}
+</style>
+</head>
+<body>
+<nav class="sidebar">
+  <div class="brand">信息雷达<span class="sub">个人情报中心</span></div>
+  <div class="side-label">页面</div>
+  <div class="side-nav">
+    <a href="/dashboard">概览</a>
+    <a href="/web3" class="active">Web3 学习雷达</a>
+  </div>
+  <div class="side-label">本页导航</div>
+  <div class="side-sec">
+    <a href="#sec-summary">本期总结</a>
+    <a href="#sec-vuln">安全漏洞与风险</a>
+    <a href="#sec-chain">公链动态</a>
+    <a href="#sec-wallet">钱包与账户</a>
+    <a href="#sec-tech">新技术与学习</a>
+  </div>
+  <div class="side-foot">
+    <span id="updated-at" class="updated"></span>
+  </div>
+</nav>
+<div class="topbar">
+  <div class="filter-btns" id="hours-btns">
+    <button class="fbtn" data-hours="24">24 小时</button>
+    <button class="fbtn" data-hours="72">3 天</button>
+    <button class="fbtn active" data-hours="168">7 天</button>
+    <button class="fbtn" data-hours="720">30 天</button>
+  </div>
+  <button class="fbtn fbtn-primary" id="fetch-btn">&#x27F3; 立即抓取</button>
+  <span class="fetch-note" id="fetch-note"></span>
+</div>
+<div class="main">
+  <div class="stats">
+    <div class="stat-card" data-target="sec-tech"><div class="label">Web3 条目</div><div class="value" id="stat-total">-</div></div>
+    <div class="stat-card" data-target="sec-vuln"><div class="label">安全漏洞</div><div class="value danger" id="stat-vuln">-</div></div>
+    <div class="stat-card" data-target="sec-chain"><div class="label">公链</div><div class="value chain" id="stat-chain">-</div></div>
+    <div class="stat-card" data-target="sec-wallet"><div class="label">钱包</div><div class="value wallet" id="stat-wallet">-</div></div>
+  </div>
+
+  <div class="panel" id="sec-summary">
+    <h3><span class="caret">▼</span> 本期总结</h3>
+    <div class="desc">LLM 综合近期 web3 条目生成的整体解读（生成后缓存复用）。</div>
+    <div class="panel-body" id="web3-summary-body"><div class="empty">加载中…</div></div>
+  </div>
+
+  <div class="panel" id="sec-vuln">
+    <h3><span class="caret">▼</span> 安全漏洞与风险</h3>
+    <div class="desc">漏洞披露、攻击事件、钓鱼与私钥风险——优先核实来源可信度再采取行动。</div>
+    <div class="panel-body" id="list-vuln"></div>
+  </div>
+    <div class="layout">
+      <div class="col-main">
+    <div class="panel" id="sec-chain">
+    <h3><span class="caret">▼</span> 公链动态（详细）</h3>
+    <div class="desc">公链升级、共识与 Layer2 进展——详细展示，来源明确可追溯。</div>
+    <div class="panel-body" id="list-chain"></div>
+  </div>
+    <div class="panel" id="sec-wallet">
+    <h3><span class="caret">▼</span> 钱包与账户（详细）</h3>
+    <div class="desc">钱包、账户抽象、多签与托管——详细展示，来源明确可追溯。</div>
+    <div class="panel-body" id="list-wallet"></div>
+  </div>
+      </div>
+      <aside class="col-rail">
+    <div class="panel" id="sec-tech">
+    <h3><span class="caret">▼</span> 新技术与学习</h3>
+    <div class="desc">新开源项目、技术研究、开发教程与行业消息。</div>
+    <div class="panel-body" id="list-tech"></div>
+  </div>
+      </aside>
+    </div>
+</div>
+
+<div class="modal-backdrop" id="modal-backdrop">
+  <div class="modal">
+    <button class="close" id="modal-close">关闭</button>
+    <h2 id="modal-title"></h2>
+    <div class="meta" id="modal-meta"></div>
+    <div class="body" id="modal-body"></div>
+  </div>
+</div>
+
+<script>
+var currentHours = 168;
+var apiKey = sessionStorage.getItem('messageinfra_key') || '';
+var FETCH_STAGE_TEXT = {fetch:'抓取信息源…', process:'流水线处理中…', store:'入库…', idle:'收尾…'};
+
+function q(id){return document.getElementById(id)}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+function timeAgo(iso){
+  if(!iso) return '';
+  var t = new Date(iso); if(isNaN(t)) return '';
+  var s = (Date.now()-t.getTime())/1000;
+  if(s<3600) return Math.max(1,Math.floor(s/60))+' 分钟前';
+  if(s<86400) return Math.floor(s/3600)+' 小时前';
+  return Math.floor(s/86400)+' 天前';
+}
+function credClass(v){return v<0.4?'low':(v<0.7?'mid':'high')}
+
+function fetchJSON(u){
+  var opts = {};
+  if(apiKey) opts.headers = {'Authorization':'Bearer '+apiKey};
+  return fetch(u, opts).then(function(r){
+    if(r.status===401){
+      var k = prompt('请输入 API Key:');
+      if(k){ apiKey=k; sessionStorage.setItem('messageinfra_key',k); return fetchJSON(u); }
+      throw new Error('401');
+    }
+    if(!r.ok) throw new Error(''+r.status);
+    return r.json();
+  });
+}
+function postJSON(u){
+  var headers = {'Content-Type':'application/json'};
+  if(apiKey) headers['Authorization'] = 'Bearer '+apiKey;
+  return fetch(u, {method:'POST', headers:headers, body:'{}'}).then(function(r){
+    if(r.status===401){
+      var k = prompt('请输入 API Key:');
+      if(k){ apiKey=k; sessionStorage.setItem('messageinfra_key',k); return postJSON(u); }
+      throw new Error('401');
+    }
+    if(!r.ok) throw new Error(''+r.status);
+    return r.json();
+  });
+}
+
+function skeleton(){return '<div class="skel"><div class="line w60"></div><div class="line w40"></div></div><div class="skel"><div class="line w80"></div><div class="line w40"></div></div>'}
+function showSkeletons(){['list-vuln','list-chain','list-wallet','list-tech'].forEach(function(id){q(id).innerHTML=skeleton()})}
+
+function metaHtml(it){
+  var parts = [];
+  parts.push('<span class="src-badge">来源: '+(it.url?'<a href="'+esc(it.url)+'" target="_blank" rel="noopener">'+esc(it.source||'?')+'</a>':esc(it.source||'?'))+'</span>');
+  var cred = typeof it.credibility_score==='number' ? it.credibility_score : 0.5;
+  parts.push('<span>可信度 <span class="cred '+credClass(cred)+'">'+Math.round(cred*100)+'%</span></span>');
+  parts.push('<span class="urg '+esc(it.urgency||'low')+'">'+esc(it.urgency||'low')+'</span>');
+  if(it.processed_at) parts.push('<span>'+timeAgo(it.processed_at)+'</span>');
+  if(it.url) parts.push('<a class="ext" href="'+esc(it.url)+'" target="_blank" rel="noopener" onclick="event.stopPropagation()">原文 ↗</a>');
+  return parts.join('');
+}
+
+function cardHtml(it, cat){
+  var title = it.url
+    ? '<a href="'+esc(it.url)+'" target="_blank" rel="noopener" onclick="event.stopPropagation()">'+esc(it.title||it.url)+'</a>'
+    : esc(it.title||'');
+  var summary = it.summary ? '<div class="summary">'+esc(it.summary)+'</div>' : '';
+  return '<div class="card '+cat+'" data-id="'+esc(it.id||'')+'">'
+    + '<div class="title">'+title+'</div>'
+    + '<div class="meta">'+metaHtml(it)+'</div>'
+    + summary
+    + '</div>';
+}
+
+function renderList(elId, items, cat, emptyText){
+  var el = q(elId);
+  if(!items || !items.length){ el.innerHTML = '<div class="empty">'+emptyText+'</div>'; return; }
+  el.innerHTML = items.map(function(it){return cardHtml(it, cat)}).join('');
+}
+
+function load(){
+  showSkeletons();
+  loadSummary();
+  fetchJSON('/api/v1/web3?hours='+currentHours)
+    .then(function(d){
+      var cats = d.categories || {};
+      var counts = d.counts || {};
+      q('stat-total').textContent = d.total || 0;
+      q('stat-vuln').textContent = counts.vuln || 0;
+      q('stat-chain').textContent = counts.chain || 0;
+      q('stat-wallet').textContent = counts.wallet || 0;
+      renderList('list-vuln', cats.vuln, 'vuln', '时间窗内暂无安全漏洞相关条目');
+      renderList('list-chain', cats.chain, 'chain', '时间窗内暂无公链相关条目');
+      renderList('list-wallet', cats.wallet, 'wallet', '时间窗内暂无钱包相关条目');
+      renderList('list-tech', cats.tech, 'tech', '时间窗内暂无新技术条目——确认调度器已启用 web3 主题并完成一轮抓取');
+      q('updated-at').textContent = '更新于 ' + new Date().toLocaleTimeString('zh-CN', {hour:'2-digit',minute:'2-digit'});
+    })
+    .catch(function(e){
+      var msg = e.message==='401' ? '需要 API Key 才能访问' : '加载失败: '+esc(e.message);
+      ['list-vuln','list-chain','list-wallet','list-tech'].forEach(function(id){
+        q(id).innerHTML = '<div class="empty">'+msg+'</div>';
+      });
+    });
+}
+
+/* ---- Web3 summary (LLM, cached) ---- */
+function loadSummary(fresh){
+  var body = q('web3-summary-body');
+  if(!body) return;
+  body.innerHTML = '<div class="empty">'+(fresh?'重新生成中':'生成中')+'（约 1 分钟）…</div>';
+  fetchJSON('/api/v1/web3/summary?hours='+currentHours+(fresh?'&fresh=true':''))
+    .then(function(d){
+      if(!d.available){
+        body.innerHTML = '<div class="empty">'+esc(d.message||'暂无总结')+'</div>';
+        return;
+      }
+      body.innerHTML = '<div class="md-lite" style="font-size:13px;color:var(--muted-strong);line-height:1.8">'+renderMdLite(d.summary||'')+'</div>'
+        + '<div style="font-size:11px;color:var(--muted);margin-top:10px">基于 '+(d.items_total||0)+' 条 web3 信息 · 生成于 '+timeAgo(d.generated_at)
+        + ' · <a onclick="loadSummary(true)" style="cursor:pointer;color:var(--accent)">重新生成</a></div>';
+    })
+    .catch(function(e){
+      body.innerHTML = '<div class="empty" style="color:var(--red)">总结生成失败'
+        +' · <a onclick="loadSummary('+(fresh?'true':'false')+')" style="cursor:pointer;color:var(--accent)">重试</a></div>';
+    });
+}
+
+/* ---- Async manual fetch ---- */
+function triggerFetch(){
+  var btn = q('fetch-btn'), note = q('fetch-note');
+  btn.disabled = true;
+  note.className = 'fetch-note';
+  note.textContent = '提交任务…';
+  postJSON('/api/v1/fetch/async').then(function(d){
+    pollFetchTask(d.task_id);
+  }).catch(function(e){
+    btn.disabled = false;
+    note.className = 'fetch-note error';
+    var m = ''+e.message;
+    note.textContent = m.indexOf('503')>=0 ? '调度器未运行' : (m.indexOf('409')>=0 ? '已有抓取任务进行中' : '任务提交失败');
+  });
+}
+function pollFetchTask(taskId){
+  var btn = q('fetch-btn'), note = q('fetch-note');
+  fetchJSON('/api/v1/fetch/status/'+taskId).then(function(d){
+    if(d.status==='running'){
+      note.className = 'fetch-note';
+      note.textContent = FETCH_STAGE_TEXT[d.stage] || '进行中…';
+      setTimeout(function(){pollFetchTask(taskId)}, 3000);
+      return;
+    }
+    btn.disabled = false;
+    if(d.status==='completed'){
+      var s = d.stats || {};
+      note.className = 'fetch-note success';
+      note.textContent = '完成: 抓取 '+(s.total||0)+' 条，通过 '+(s.filtered_in||0)+' 条';
+      load();
+      loadSummary(true);
+    }else{
+      note.className = 'fetch-note error';
+      note.textContent = '抓取失败: '+(d.error||'未知错误');
+    }
+  }).catch(function(){
+    btn.disabled = false;
+    note.className = 'fetch-note error';
+    note.textContent = '状态查询失败（任务可能仍在服务端运行）';
+  });
+}
+q('fetch-btn').addEventListener('click', triggerFetch);
+
+/* ---- Detail modal ---- */
+function openDetail(id){
+  if(!id) return;
+  fetchJSON('/api/v1/item/'+encodeURIComponent(id))
+    .then(function(d){
+      q('modal-title').textContent = d.title || '(无标题)';
+      var meta = [];
+      if(d.source) meta.push('来源: '+esc(d.source));
+      if(typeof d.credibility_score==='number') meta.push('可信度: '+Math.round(d.credibility_score*100)+'%');
+      if(d.urgency) meta.push('紧急度: '+esc(d.urgency));
+      if(d.processed_at) meta.push(timeAgo(d.processed_at));
+      if(d.url) meta.push('<a class="ext" href="'+esc(d.url)+'" target="_blank" rel="noopener">原文 ↗</a>');
+      q('modal-meta').innerHTML = meta.map(function(m){return '<span>'+m+'</span>'}).join('');
+      q('modal-body').innerHTML = '<div style="white-space:pre-wrap;word-break:break-word">'+esc(d.summary || d.content || '(无详细内容)')+'</div>'
+        + '<div style="margin-top:16px;border-top:1px solid var(--border);padding-top:14px">'
+        + '<div style="font-size:12px;font-weight:600;color:var(--muted);margin-bottom:8px">深度分析</div>'
+        + '<div id="deep-analysis-area"><button class="fbtn" id="deep-analysis-btn">🔍 生成深度分析（首次约 1 分钟）</button></div></div>';
+      q('modal-backdrop').classList.add('open');
+      q('deep-analysis-btn').addEventListener('click', function(){requestDeepAnalysis(id)});
+    })
+    .catch(function(){});
+}
+
+/* ---- Deep analysis (on-demand LLM) ---- */
+function renderMdLite(text){
+  var html = esc(text||'');
+  html = html.replace(/^---$/gm,'<div style="border-top:1px solid var(--border);margin:10px 0"></div>');
+  html = html.replace(/^# (.*)$/gm,'<div style="font-weight:700;font-size:16px;margin:16px 0 8px;color:var(--text)">$1</div>');
+  html = html.replace(/^#### (.*)$/gm,'<div style="font-weight:700;font-size:13px;margin:12px 0 4px;color:var(--text)">$1</div>');
+  html = html.replace(/^### (.*)$/gm,'<div style="font-weight:700;font-size:14px;margin:14px 0 4px;color:var(--text)">$1</div>');
+  html = html.replace(/^## (.*)$/gm,'<div style="font-weight:700;font-size:15px;margin:16px 0 6px;color:var(--text)">$1</div>');
+  html = html.replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>');
+  html = html.replace(/^- (.*)$/gm,'<div style="padding-left:14px">• $1</div>');
+  html = html.replace(/\n{2,}/g,'<div style="height:8px"></div>');
+  html = html.replace(/\n/g,'<br>');
+  return html;
+}
+function renderDeepAnalysisResult(d, itemId){
+  var area = q('deep-analysis-area');
+  if(!area) return;
+  area.innerHTML = '<div class="md-lite" style="font-size:13px;color:var(--muted-strong);line-height:1.8">'+renderMdLite(d.analysis||'')+'</div>'
+    + '<div style="font-size:11px;color:var(--muted);margin-top:8px">'+(d.cached?'缓存结果 · ':'')+'生成于 '+timeAgo(d.generated_at)
+    + ' · <a onclick="requestDeepAnalysisFresh(\''+esc(itemId)+'\')" style="cursor:pointer;color:var(--accent)">重新分析</a></div>';
+}
+function requestDeepAnalysis(itemId){
+  var area = q('deep-analysis-area');
+  if(!area) return;
+  area.innerHTML = '<div class="empty">深度分析中（首次约 1 分钟）…</div>';
+  postJSON('/api/v1/item/'+encodeURIComponent(itemId)+'/analyze').then(function(d){
+    renderDeepAnalysisResult(d, itemId);
+  }).catch(function(e){
+    var msg = ''+e.message;
+    area.innerHTML = '<div class="empty" style="color:var(--red)">分析失败'+(msg.indexOf('504')>=0?'（超时）':'')
+      +' · <a onclick="requestDeepAnalysis(\''+esc(itemId)+'\')" style="cursor:pointer;color:var(--accent)">重试</a></div>';
+  });
+}
+function requestDeepAnalysisFresh(itemId){
+  var area = q('deep-analysis-area');
+  if(!area) return;
+  area.innerHTML = '<div class="empty">重新分析中…</div>';
+  postJSON('/api/v1/item/'+encodeURIComponent(itemId)+'/analyze?fresh=true').then(function(d){
+    renderDeepAnalysisResult(d, itemId);
+  }).catch(function(){
+    area.innerHTML = '<div class="empty" style="color:var(--red)">分析失败</div>';
+  });
+}
+q('modal-close').addEventListener('click', function(){ q('modal-backdrop').classList.remove('open'); });
+q('modal-backdrop').addEventListener('click', function(e){ if(e.target===this) this.classList.remove('open'); });
+document.addEventListener('click', function(e){
+  var card = e.target.closest ? e.target.closest('.card') : null;
+  if(card && card.dataset.id) openDetail(card.dataset.id);
+});
+
+/* ---- Section collapse ---- */
+var panels = document.querySelectorAll('.panel h3');
+for(var i=0;i<panels.length;i++){
+  panels[i].addEventListener('click', function(){
+    this.parentElement.classList.toggle('collapsed');
+  });
+}
+
+/* ---- Stat cards scroll to section ---- */
+var statCards = document.querySelectorAll('.stat-card');
+for(var j=0;j<statCards.length;j++){
+  statCards[j].addEventListener('click', function(){
+    var t = q(this.dataset.target);
+    if(!t) return;
+    t.classList.remove('collapsed');
+    t.scrollIntoView({behavior:'smooth', block:'start'});
+  });
+}
+
+q('hours-btns').addEventListener('click', function(e){
+  var btn = e.target.closest('.fbtn'); if(!btn) return;
+  currentHours = parseInt(btn.dataset.hours, 10) || 168;
+  var btns = q('hours-btns').querySelectorAll('.fbtn');
+  for(var i=0;i<btns.length;i++) btns[i].classList.toggle('active', btns[i]===btn);
+  load();
+});
+
+load();
+setInterval(load, 5*60*1000);
+</script>
+</body>
+</html>

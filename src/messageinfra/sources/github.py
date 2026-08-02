@@ -42,16 +42,20 @@ class GitHubSource(BaseHTTPSource):
         self,
         mode: str = "trending",
         language: str = "",
+        query: str = "",
         max_items: int = 30,
         timeout: int = 15,
     ) -> None:
         super().__init__(timeout=timeout, headers=GH_HEADERS)
         self.mode = mode
         self.language = language
+        self.query = query
         self.max_items = max_items
 
     @property
     def name(self) -> str:
+        if self.query:
+            return f"github:{self.query}"
         return f"github:{self.mode}"
 
     async def fetch(self) -> list[InfoItem]:
@@ -71,7 +75,12 @@ class GitHubSource(BaseHTTPSource):
     async def _fetch_trending(self) -> list[InfoItem]:
         assert self._client is not None
         week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%d")
-        query = f"created:>{week_ago} stars:>10"
+        if self.query:
+            # Custom search base (e.g. "topic:web3") — looser star gate for
+            # niche topics so new open-source projects still surface.
+            query = f"{self.query} created:>{week_ago} stars:>5"
+        else:
+            query = f"created:>{week_ago} stars:>10"
         if self.language:
             query += f" language:{self.language}"
 

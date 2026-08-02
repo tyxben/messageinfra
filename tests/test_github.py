@@ -253,3 +253,23 @@ class TestGitHubSource:
         assert src._client is not None
         await src.close()
         assert src._client is None
+
+
+class TestQueryParam:
+    def test_name_property_query(self):
+        src = GitHubSource(query="topic:web3")
+        assert src.name == "github:topic:web3"
+
+    @respx.mock
+    async def test_fetch_trending_with_query(self):
+        """Custom query should be used as the search base."""
+        route = respx.get(f"{GH_API}/search/repositories").mock(
+            return_value=httpx.Response(200, json=SAMPLE_TRENDING_RESPONSE)
+        )
+        src = GitHubSource(query="topic:web3", max_items=10)
+        items = await src.fetch()
+        assert len(items) == 2
+        url_str = str(route.calls[0].request.url)
+        assert "topic%3Aweb3" in url_str or "topic:web3" in url_str
+        assert items[0].source == "github:topic:web3"
+        await src.close()
